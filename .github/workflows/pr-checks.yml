@@ -3,19 +3,23 @@
 # needs the Docker of the GitHub-hosted runner).
 #
 # A fresh checkout does not compile without codegen (the generated code is not tracked):
-# `make tools generate` runs protoc for proto/*.proto, then go-jsonschema for model/registration_model.go.
+# `make tools generate` runs protoc for proto/*.proto.
 # Versions fixed, each release older than 7 days (checked 2026-10-28): Go 1.26.10 (2026-10-19),
-# protoc 29.3 (2025-01-08); protoc-gen-go, protoc-gen-go-grpc and go-jsonschema at the versions in
+# protoc 29.3 (2025-01-08); protoc-gen-go and protoc-gen-go-grpc at the versions in
 # go.mod. Actions pinned by commit SHA.
 # Every job keeps its output as an artifact for 30 days (test-results-<job>),
 # for the CI report collector (vfeeg-development/eegfaktura-dev).
+#
+# Go cache: module and build cache under go-test-<os>-go<version>-<hash of go.sum>. The full suite saves it, the unit
+# job only restores it (setup-go's own cache was saved by the job that finished first, the unit job, without the
+# race build). go-cache.yml saves the same key on the default branch, so a pull request starts warm.
 
 name: PR Checks
 
 on:
   pull_request:
     # a commit that only changes the CHANGELOG (release PR) runs no checks (platform#239); schedules still run
-    paths-ignore: ['CHANGELOG.md']
+    paths-ignore: ['CHANGELOG.md', 'changelog.d/**']
   workflow_dispatch:
 
 permissions:
@@ -54,6 +58,16 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Go cache (restore only)
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-test-${{ runner.os }}-go${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-test-${{ runner.os }}-go${{ env.GO_VERSION }}-
 
       - name: Generate code
         run: |
@@ -114,6 +128,16 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Go cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-test-${{ runner.os }}-go${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-test-${{ runner.os }}-go${{ env.GO_VERSION }}-
 
       - name: Generate code
         run: |

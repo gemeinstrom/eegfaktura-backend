@@ -15,19 +15,10 @@ import (
 	mqttclient "at.ourproject/vfeeg-backend/mqtt"
 	"github.com/gorilla/mux"
 	"github.com/jjeffery/civil"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/guregu/null.v4"
 )
-
-func init() {
-	viper.Set("database.host", "localhost")
-	viper.Set("database.port", 6432)
-	viper.Set("database.user", "postgresuser")
-	viper.Set("database.password", "postgresPW")
-	viper.Set("database.dbname", "postgresdb")
-}
 
 func Test_registerParticipant(t *testing.T) {
 	registerObject := `{
@@ -40,22 +31,22 @@ func Test_registerParticipant(t *testing.T) {
 		"titleBefore": "",
 		"titleAfter": "",
 		"residentAddress": {
-		"street": "Lambacherstraße",
+		"street": "Musterstraße",
 				"type": "RESIDENCE",
 				"city": "Haag am Hausruck",
 				"streetNumber": "39",
 				"zip": "4680"
 		},
 		"billingAddress": {
-		"street": "Lambacherstraße",
+		"street": "Musterstraße",
 				"type": "BILLING",
 				"city": "Haag am Hausruck",
 				"streetNumber": "39",
 				"zip": "4680"
 	},
 		"contact": {
-			"email": "obermueller.peter@gmail.com",
-			"phone": "06603611758"
+			"email": "max.mustermann@example.at",
+			"phone": "06600000000"
 	},
 		"accountInfo": {
 		"iban": "ATxxxxxxxxxxxxxxxxxx",
@@ -74,7 +65,7 @@ func Test_registerParticipant(t *testing.T) {
 	"direction": "CONSUMPTION",
 	"status": "NEW",
 	"meteringPoint": "AT0030000000000000000000000000011",
-	"street": "Lambacherstraße",
+	"street": "Musterstraße",
 	"streetNumber": "39",
 	"zip": "4680",
 	"city": "Haag am Hausruck"
@@ -89,15 +80,8 @@ func Test_registerParticipant(t *testing.T) {
 	fmt.Printf("Part: %+v\n", p)
 }
 
-//func Test_ConfirmParticipant(t *testing.T) {
-//	participantId := "ea9942da-03da-11ee-b82b-5a985b4b033a"
-//	participant, err := database.QueryParticipant(participantId)
-//
-//	require.NoError(t, err)
-//	fmt.Printf("P: %+v\n", participant)
-//}
-
 func Test_confirmParticipantOnline(t *testing.T) {
+	fixToday(t, civil.Today()) // the expectations below count from the local day
 	type args struct {
 		tenant      string
 		request     string
@@ -139,10 +123,6 @@ func Test_confirmParticipantOnline(t *testing.T) {
 		return string(b)
 	}
 
-	//database.ConnectToDatabase = func() (*sqlx.DB, error) {
-	//	return openTestDb()
-	//}
-
 	claims := &middleware.PlatformClaims{Username: "test"}
 
 	findMeteringPoint := func(meters []*model.MeteringPoint, meterId string) *model.MeteringPoint {
@@ -160,13 +140,15 @@ func Test_confirmParticipantOnline(t *testing.T) {
 		check func(t *testing.T, recorder *httptest.ResponseRecorder, pUnderTest *model.EegParticipant)
 	}{
 		{
-			name: "Confirming a participant in the future",
+			// platform#272: the start date comes from the stored metering point (2023-08-16, "member since"
+			// 2023-10-11, both past: tomorrow), not from the date in the body
+			name: "Confirming a participant: a future date in the body is not used",
 			args: args{
 				tenant:  "TE000002",
 				request: getRequest(civil.Today().AddDate(0, 0, 10)),
 				mqttReqFunc: func(eeg *model.Eeg, meter *model.MeteringPoint, from *int64) error {
-					fmt.Printf("Confirming participant %+v, %v (%v)\n", *meter, *from, civil.Today().AddDate(0, 0, 10).Unix()*1000)
-					assert.Equal(t, civil.Today().AddDate(0, 0, 10).Unix()*1000, *from)
+					fmt.Printf("Confirming participant %+v, %v (%v)\n", *meter, *from, civil.Today().AddDate(0, 0, 1).Unix()*1000)
+					assert.Equal(t, civil.Today().AddDate(0, 0, 1).Unix()*1000, *from)
 					return nil
 				},
 			},

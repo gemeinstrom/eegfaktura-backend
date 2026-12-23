@@ -6,7 +6,532 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and
 versioning follows the deployment release tags. Detailed diffs stay in the `git log`;
 this changelog highlights the changes relevant for overview and operations.
 
+Changes that are merged but not released yet are in `changelog.d/` (one file per pull request, see its
+README); the release moves them here.
+
 ## [Unreleased]
+
+## [1.29.0] – 2026-12-13
+
+### Fixed
+- **Findings of the review of platform#310/#311** (supply gaps):
+  - 2: moving a metering point to another member takes its gaps along (same transaction); before, the new member's report
+    showed L0 again and the gaps stayed with the old member. Archiving keeps the gaps with the member (the entry stays),
+    deleting a member removes them (cascade, as before); a metering point can only be removed while it was never active,
+    so it has none.
+  - 7: no gap for an entry that was never active (`activesince` NULL, e.g. INIT, revoked with an end date, then ABSCHLUSS).
+  - 8a: the answer of `PUT .../meteringpoint/{pid}/{mid}` carries the stored gaps, not the ones of the request.
+  - 8b: changing a gap (gRPC SUPPLYGAP) is serialized per tenant, member and metering point (advisory lock), so two
+    support changes at the same time cannot both pass the overlap check. A reactivation (recording a gap) does not take
+    the lock.
+  - 8c: the gaps of a member are read with the tenant, like its metering points.
+  - 8d: a gap change is refused (400, `ErrGapActive`) if the new range contains the day of the first activation
+    (`activesince`) or reaches the end date (`inactivesince`) of the entry. Not checked: periods between two gaps and the
+    time after the last gap of an active entry; the data has no reliable restart date there (activesince stays at the first
+    activation, inactivesince is reset by every reactivation). If "Aktiv seit" is moved past an existing gap, that gap
+    can only be deleted (the next reactivation records it again), not changed.
+- gRPC `UpdateEegRequest` class SUPPLYGAP (contract change, caller: eegfaktura-admin-backend, which forwards
+  `reply.message` to eegfaktura-admin): a missing tenant, member, metering point or `gapFrom` is answered with status 400
+  (was 501, which the admin reads as "class unknown"); the messages of 400 and 404 are short German sentences for support
+  staff, e.g. "Lücke nicht gefunden – bitte neu laden", "Überschneidung mit einer anderen Lücke", "Von liegt nach Bis",
+  "Ungültiges Datum", "Nur Von oder nur Bis angegeben", "Die Lücke reicht in einen aktiven Zeitraum". Other classes are
+  unchanged.
+
+### Added
+- Log events for supply gaps with `event.action` `metering.gap.recorded` (a reactivation recorded a gap, logged after the commit),
+  `metering.gap.changed`, `metering.gap.deleted` (support, SUPPLYGAP), `metering.gap.refused` and `metering.gap.failed`,
+  with `tenant`, `meteringPointId`, `participantId` and `gap.from`/`gap.to` (3).
+
+## [1.28.0] – 2026-12-13
+
+### Added
+- **Support corrects or deletes a stored supply gap** (platform#311). gRPC `UpdateEegRequest.UPDATE_CLASS` gets `SUPPLYGAP = 5`
+  (`proto/admin.proto`; caller: eegfaktura-admin-backend). Required: `tenant`, `participantId`, `meteringPoint`,
+  `value["gapFrom"]` (YYYY-MM-DD, the start of the stored gap); optional `value["from"]` and `value["to"]`: both given
+  change the gap to [from, to], both absent or empty delete it. Dates strictly YYYY-MM-DD (no roll-over: 2026-11-31 is
+  invalid). Replies (`UpdateEegReply.status`): 201 done; 400 invalid date, from after to, only one of from/to, or an
+  overlap with another gap of the same tenant, metering point and member; 404 gap not found; 501 tenant, participant,
+  metering point or gapFrom missing; a database error is a gRPC error (like the other update classes). A change is a
+  delete and an insert in one transaction (`created_at` becomes the time of the change). The new range is not checked
+  against the entry's active window: support's decision. admin-backend reads the table (README, readers).
+- **Gaps of a metering point at the same member are stored** (platform#310, reported by support). When a metering point
+  with status INACTIVE and an end date (`inactivesince` before 2999-12-31) is set ACTIVE again, the days in between (the
+  day after `inactivesince` to the day before the new start, both included; none if the new start is the next day or
+  earlier) are saved in the new table `base.meteringpoint_gap`, in the transaction of the reactivation and before
+  `inactivesince` is reset. Paths: the EDA answers and the admin status update (`MeteringPointsSetStatus`) and the grid
+  operator's metering point list (`UpdateActiveMeteringPoints`, the gap ends before the earliest list entry after
+  `inactivesince`). No gap where the new start is only a fallback: EDA rejection code 156 (today) and an activation
+  without a date (confirm participant, admin status update) reactivate as before; a list entry without `From` too. A gap
+  with the same start is overwritten, the last activation wins. Contract: `meters[].participantState.gaps` of the metering point JSON (participant list, one member, metering
+  point endpoints) is a list of `{"from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}` (days included, ascending), always present
+  (`[]` without a gap), read only. Caller: eegfaktura-web, which passes the gaps on to eegfaktura-energystore so the
+  energy report skips them instead of counting L0; older callers ignore the field. Migration `20261212120000_meteringpoint_gap`
+  (new table only, no data migration: earlier gaps are not added). Rollback: an older image ignores the table; the down
+  migration drops it and the stored gaps are lost (the report counts L0 again).
+
+### Fixed
+- **Internal `getParticipant` returns the error of loading the metering points** (pre-existing error, met with
+  platform#310): it only logged it. No route uses it (tests only), so no HTTP answer changes; the routes
+  `GET /participant` already returned the error.
+
+### Changed
+- **CI: the security scan restores the sbt cache** (shared `security-scan.yml`, synced from eegfaktura-testbench). Its
+  "Build dependencies" job started sbt without a cache and fetched sbt and the build's plugins from Maven Central on every
+  run (HTTP 429 in eda-xp on 2026-12-06); it now restores the repository's sbt cache, read only. The m2 cache key also
+  follows `project/build.properties` and `project/*.scala` (W-261028-mm7). Without `build.sbt` nothing changes.
+- **CI: the security scan also runs for a commit that changes only the CHANGELOG** (shared `security-scan.yml`).
+  Such a commit skipped the whole scan, the secret scan included, and the next push's range starts after it; release
+  commits still build no image (`rolling-release.yml`). The scan results kept for the CI report now carry the line numbers
+  of misconfigurations (W-261207-mm2) and no scan metadata; the secrets summary names the range step's outcome.
+- **CI: the Go cache holds what the full test suite needs.** setup-go's cache was saved by the job that finished
+  first, the unit job, so the full suite rebuilt every package with the race detector on each run, and the first run of every pull request started without any cache.
+  Now only the full suite saves the cache and the unit job only restores it; the new workflow `go-cache.yml` builds the
+  checks' packages on a push to `master` (no test runs) whenever `go.sum` or the Go version gives a new key, so pull
+  requests start warm. Measured: the full test step went from 88 s to 53 s with the cache (CI); building all test packages with the race detector takes 52 s cold and 6 s warm (locally).
+
+## [1.27.0] – 2026-12-06
+
+### Fixed
+- **A rejection decided all its metering points by the codes of the whole message** (backend 261206-mm1,
+  pre-existing): the codes of all `responseData` entries went into one list and one code decided status and stored
+  code of every metering point (ABLEHNUNG with 188 for A and 203 for B: both INVALID with 188). Each metering
+  point now gets the outcome of its own codes; points with the same status and code are written together.
+  Visible changes for ordinary rejections (ABLEHNUNG): a message whose points get different codes now gives one
+  notification per group instead of one combined card; the same reason is no longer repeated once per point; code 86
+  (competing processes) now restores every point named with it, not only the first; code 156 now activates only the
+  point that carries it. New texts: 203 "Das Mitglied hat die Zustimmung im Netzbetreiber-Portal entzogen", 204
+  "Für den Zählpunkt ist derzeit keine ausreichend stabile Kommunikation möglich".
+- **Registration aborted by the grid operator stayed pending** (tracking eda-xp 261205-mm4, eda-xp#80): an abort
+  (ABBRUCH_ECON/ABBRUCH_ECOF) names its metering points in `responseData` only, so the handler found none and wrote
+  only the history entry. It now treats every named metering point exactly as a rejection does, by its own code
+  (203 consent withdrawn: rejected; 204 no stable communication: invalid; keep-active codes as in a rejection), and
+  saves the notification. Deploy the backend before or together with eda-xp#80, which delivers the community id;
+  before that, an abort without community id is dropped as before. The notification of type ABBRUCH_ECON/ECOF is
+  shown with text only after the eegfaktura-web PR of this release. Metering points that are already stuck in
+  PENDING from earlier aborts are not corrected automatically; operators find them with a read-only query (status
+  PENDING, older than 30 days).
+
+### Changed
+- **Test data without personal data**: the test fixtures and one commented-out line carried the name, address, phone
+  number and e-mail address of a real person; they now use example values (`Mustermann`, `Musterstraße`,
+  `max.mustermann@example.at`). No production change. The EEG signature in the parser test stays, because it must
+  match the community's real mail template.
+- **Code quality** (code-quality review 2026-12, 261205-mm2): no change of answers or behaviour. Named error codes
+  (`model.Code…`, 1060–1063 now declared) and `model.HasCode` (2); `VfeegError.Unwrap`, every `errors.Is`/`errors.As`
+  caller checked (3); one helper for the answer with the user text (4); one transaction frame for bulk change and
+  bank data preview/apply and a shared first-bank-account join (5); the grid operator date of an activation decided
+  once (6); one helper for the empty IBAN of a new bank account row (7); the debit types as constants with one
+  `model.IsDirectDebit` (8); `mqtt.ReceiverFor` without a pass-through (11); leftovers removed (13). Tests: the eda
+  log tests read the JSON log through the field allow-list instead of the logrus text (1); the bulk lock test waits
+  on an advisory lock instead of a two-second `pg_sleep` window (12). Not done: the three free-text cleaners (9),
+  whose different rules would change results if unified, and the two sources of "today" (10).
+
+- **Code quality, whole code** (full code-quality review 2026-12, 261205-mm3): no change of answers, bodies,
+  database writes or MQTT payloads. Removed: the unused parts of `util`, `userController`, `excel.proto` and
+  unused helpers and commented-out code (mm3-19, -20, -21). Tests: the EDA handler tests that asserted nothing
+  now assert the history and notification rows, empty tests are gone, every mqtt test has its own broker, the
+  unused viper `init()` of the api tests is gone (mm3-2, -17, -18). One response-code table in `eda` with named
+  codes (mm3-7); one inbound helper for the EDA handlers, their error logs now carry `err` and `tenant`, and the
+  database of the handler is passed on (mm3-6, -23 partly); one gRPC mail helper with `grpc.NewClient` (mm3-15);
+  one metering point select with filters (mm3-3); one table for the partial participant update (mm3-14); one
+  e-mail normalisation helper (mm3-22); one tail for the two partition factor endpoints (mm3-16); one
+  `authenticate` helper and one `toUpper` in the middleware, status codes unchanged (mm3-8 duplication, -24); the
+  bare `BadProcessError` codes are named, the answer is unchanged (mm3-13 naming); the planning of
+  `requestMeteringPointValues` is two pure functions with tests (mm3-11); `transformExcelData` is split into rows
+  and sheet, the import result is held by a golden test, the sheet is still streamed (mm3-12); the unused
+  `FindMeteringById` layer is removed and `ToSQL` errors are checked (mm3-4, -5 partly). The tariff reads and
+  the active-period read now get the request's context: a request the client gives up cancels its query, which then
+  logs its ERROR instead of running to the end (mm3-5). A failed request is logged at the edge (`respondWith`, ERROR
+  with tenant, code and error); the duplicate logs of the DAO writes and of the JSON-decode and GetEeg errors of the
+  handlers are gone, about 30 handler logs before `respondWith` remain (mm3-1 partly). Not done: the status codes of the token check (mm3-8), the response shape
+  (mm3-13), the two mail systems (mm3-10), collapsing the remaining DAO layers (mm3-4),
+  context for the writing statements (mm3-5), the graph resolvers' database (mm3-23).
+
+### Removed
+- **MQTT command `register-eeg`** (topic `eda/response/<tenant>/command/register-eeg`, 261205-mm3 #9): it had no sender
+  in the system (eda-xp, admin-backend, web, admin, billing and energystore never publish it; communities are
+  registered through gRPC `RegisterEegService`). The backend now ignores the command like any unknown one. With it go
+  `model.RegisterEegRequest` and its schema `registration.schema.json`, `factory.GetEegFromRegisterEeg`,
+  `db.RegisterEeg` and the go-jsonschema generator (`make generate` runs protoc only).
+
+### Fixed
+- **Log field `conversationId` kept** (261205-mm1): the process history logs ("History message not serializable",
+  "History message unreadable, entry skipped") carried the conversation id, which the field allow-list dropped; it
+  is on the list now.
+
+### Security
+- **OpenTelemetry 1.47.0** (Dependabot alert #40, GHSA-q7gw-24fr-5p69, medium): `go.opentelemetry.io/otel/trace`, `otel` and
+  `otel/metric` 1.44.0 → 1.47.0 (indirect, new indirect `otel/log`); no code change.
+
+## [1.26.1] – 2026-12-03
+
+### Fixed
+- **Change of participation factor for several metering points rejected by the grid operator** (platform#297):
+  `ChangePartitionFactor` sent one ANFORDERUNG_CPF per grid operator with all selected metering points; grid
+  operators expect one process per metering point and answered with ABLEHNUNG_CPF („Ungültige
+  Anforderungsdaten“). Now every metering point gets its own `eda/request` message, so its own process (eda-xp gives
+  each message its own conversation id). Applies to both routes, `/meteringpoint/changepartitionfactor` and
+  `/master/updatepartfact`; their request bodies, the payload per message and eda-xp are unchanged. All metering
+  points are still checked before anything is sent; a request that names the same metering point twice is refused
+  with 400 (it would start two processes for one metering point).
+- **A rejected change of participation factor names its metering point** (platform#297): the notification of an
+  ABLEHNUNG_CPF had an empty metering point list; it now takes the metering point from the answer, so with one
+  process per metering point each rejection can be matched to its metering point. `getMeterIdSlice`, its only
+  helper, is gone.
+
+## [1.26.0] – 2026-12-02
+
+### Contract
+- **`base.billing_masterdata` gets the column `eeg_legal`** (text, last column; = `base.eeg.legal`: `verein`,
+  `genossenschaft`, `gesellschaft` or `keine`), migration `20261130090000_billing_masterdata_eeg_legal`
+  (platform#263). Readers: eegfaktura-billing, which uses it from its next version for the label of the register
+  number on the invoice (ZVR-Zahl, Firmenbuchnummer, Registernummer). An older billing reads the view with `m.*` and
+  ignores the column. **Deploy order:** backend before billing; eegfaktura-web#320 no later than billing (before it,
+  web could not save the legal form). **Rollback:** roll back billing first, then `down 1` (README, *Rollback to an
+  older image*) while the new backend is scaled to 0; otherwise every billing run fails. No data change.
+  **v3:** its `billing-view-union.sql` replaces `base.billing_masterdata` with a UNION view that lacks `eeg_legal`
+  (as it already lacks `eeg_area` and `tariff_joining_fee_text`); v3's `LegacyViewGuard` reports the column as
+  missing. v3 is not in production. Follow-up in the v3 repository: a copy of this migration in `docker/legacy-base`
+  and the column in the UNION; where the UNION is installed, this migration replaces it with the plain definition —
+  remove it with `billing-view-rollback.sql` first and reinstall it afterwards.
+
+## [1.25.0] – 2026-12-01
+
+### Added
+- **„Bankdaten übernehmen“** (konzept-bankdaten-plattform-gemeinschaft.md): two superuser-only routes in the bulk
+  change router, so the admin host reaches them under `/api/bulkchange/…` without an ingress change.
+  Both routes work on the platform community **RC000000 only** (header `tenant`, case-insensitive; any other tenant is
+  400, code 6100). `POST /bulkchange/bankdata/preview` (no body) matches every
+  member to a community by the name of its active metering point (trimmed, case-insensitive; tenant first, then RC
+  number; exactly one hit, a community at only one member) and answers one row per member: `CHANGED`,
+  `UNCHANGED_TARGET`, `NO_ACCOUNT` (the community has no IBAN, or one failing the mod-97 check: reason
+  `INVALID_IBAN`) or `NOT_MATCHABLE` with a reason. IBANs only
+  shortened (first and last four characters); no owner, no bank name. `POST /bulkchange/bankdata/apply` takes the
+  `CHANGED` rows with their fingerprints and writes IBAN (without blanks, upper-cased), owner and bank name (trimmed)
+  of the community to the member's bank account (an empty owner or bank name does not overwrite; a member without a
+  bank account row gets one without mandate date and with direct debit type `NONE`) and `lastModifiedBy`/`lastModifiedDate`; a row changed since the preview is skipped
+  (`CHANGED_SINCE_PREVIEW`). Direct debit type, mandate reference, mandate date and the communities are never
+  written. Same error codes, tenant lock (409) and body limit as the bulk change. No migration. Contract with
+  eegfaktura-admin: new fixtures `api/testdata/bulkchange/bankdata.*.json`; roll out the backend first.
+
+### Fixed
+- **A status from the grid operator is no longer reset when someone saves the metering point** (platform#291).
+  Saving a metering point (PUT `/meteringpoint/{pid}/update/{mid}`) wrote the whole metering point from the request,
+  so a member opened before an EDA message arrived (e.g. ZUSTIMMUNG_ECON → APPROVED) set the old state back. The
+  save never writes `process_state` now; for an online community it also leaves `status`, `active` and `statusCode`
+  to the EDA messages. An offline community (no EDA) keeps setting the status by hand as before, with the „Zustand“
+  select that eegfaktura-web shows EEG admins of offline communities. The answer carries the stored `processState`,
+  `status`, `statusCode` and `consentId` instead of those sent (none when no row was updated). No migration; rows
+  already reset are corrected separately.
+
+## [1.24.0] – 2026-11-29
+
+### Added
+- **Legal form „keine“** (platform#287): gRPC `RegisterEegRequest.EEG_LEGAL` gets `keine = 3` and the MQTT
+  `register-eeg` schema (`model/registration.schema.json`) the value `keine`, for communities without a legal entity
+  (GEA, P2P); stored as `keine` in `base.eeg.legal` and shown as such in the master data export. No
+  migration (the column is text). Contract change with eegfaktura-admin-backend: roll out the backend first, since it
+  refuses a legal form it does not know.
+
+## [1.23.0] – 2026-11-28
+
+### Added
+- **„Aktiv ab“ as the requested date of a registration** (platform#272, konzept-aktivierungsdatum.md). New
+  `GET /meteringpoint/registration-window` (bearer and tenant header like the other meteringpoint routes, no data of
+  the community) answers `{"from":"YYYY-MM-DD","to":"YYYY-MM-DD"}`: tomorrow to the 30th working day after today
+  (Monday to Friday without the Austrian public holidays, Easter after Gauss; 24.12. and 31.12. are working days;
+  Europe/Vienna). On 26.11.2026 the last day is 13.01.2027. web takes the limits of its date picker from it, so the
+  holidays are counted in one place. New error codes: **1208** (date or start date after the window; German text
+  with the last allowed day) and **1209** („Aktiv ab“ not changeable: registration running, or metering point active).
+
+### Changed
+- **Start date of a registration: one rule, with an upper bound** (platform#272). The three places that send
+  ANFORDERUNG_ECON (`POST /participant/{id}/confirm`, `PUT /meteringpoint/{pid}/create`,
+  `POST /meteringpoint/{pid}/register`) use one function: the later of `registeredSince` and „Mitglied seit“ (tie:
+  „Mitglied seit“), at least tomorrow, as before. New: a start date after the window is not sent (400, code 1208).
+  - `confirm` takes the date of each metering point from the database, no longer from the body (the body still names
+    the metering points). All of them are checked before anything is written: one beyond the window, and the member
+    is not confirmed and nothing is sent.
+  - `create` (online EEG, metering point not active) keeps `registeredSince` of the request, `today` without one as
+    before; a date after the window is rejected before the metering point is saved. Offline EEGs unchanged (today).
+  - `POST /participant` (new member of an online EEG): a `registeredSince` of a metering point after the window is
+    rejected (1208) before the member is saved.
+  - `register` (online EEG) evaluates `from` (ms, the day in Europe/Vienna): the grid operator is checked first, then
+    the date like a save (another day while the registration runs: 1209; after the window: 1208), stored in
+    `registeredSince`, then sent. `from` 0 or missing, or the same day: the stored date, sent again as before.
+- **Saving a metering point of an online EEG** (`PUT /meteringpoint/{pid}/update/{mid}` and
+  `PUT /meteringpoint/v2/{pid}/update/{mid}`; compared with the stored metering point after the tenant check). A
+  changed `registeredSince` is rejected while the registration runs (process state INIT, PENDING, APPROVED; 1209) or
+  when it is after the window and the metering point is not active (1208). For a metering point that is not active,
+  `participantState.activeSince` of the request is not written (only the grid operator or the support sets it; the
+  answer carries the stored date); for an active one a changed `activeSince` is rejected (1209). The same day is accepted, so saving e.g. a tariff still
+  works. Offline EEGs and the admin path (gRPC `UpdateEegRequest`, „Aktiv seit ändern“) are unchanged.
+- **ABSCHLUSS: first activation takes the date of the grid operator** (platform#272). On the first activation of an
+  entry (status still INIT) the date replaces an `activesince` entered by hand before; a re-activation of the same
+  member (status INACTIVE) keeps the first date as before. After an owner change the new member's entry is a first
+  activation. This applies to the answers of the grid operator only (ABSCHLUSS, and ABLEHNUNG with code 156 „already
+  assigned“, which sets the day of the answer). The admin's PROCESSSTATUS update (gRPC) keeps an existing date as
+  before. No schema change, no migration.
+- **REST and GraphQL answers compressed** (gzip, or deflate when the client names that first) when the client
+  sends `Accept-Encoding` (browsers always do; web and admin get it then). A client without the header gets plain
+  JSON as before. `Vary: Accept-Encoding` on every route but the downloads. In production the ingress does not
+  compress. Level `BestSpeed`. Not compressed: the file downloads `/eeg/export/masterdata` (xlsx is a zip already)
+  and `GET /eeg/mailtemplates/{key}/files/{id}` (images, PDFs), and websocket upgrades. gorilla/handlers was a
+  dependency already.
+
+### Contract
+- New `GET /meteringpoint/registration-window`; `POST /meteringpoint/{pid}/register` evaluates `from`;
+  `POST /participant/{id}/confirm` takes the dates from the database; new codes 1208/1209 on create, confirm,
+  register, update, v2/update and `POST /participant`. Caller: eegfaktura-web (needs this backend first for the window; an older backend
+  ignores `from` and answers 404 to the window).
+- Meaning of `registeredSince` for metering points of online EEGs that are not active: the requested date, no
+  longer the day of creation or „Mitglied seit“. Readers: master data API for API applications
+  (`meters[].registeredSince`), gRPC MasterData (metering point), master data export column „registriert“ (name
+  kept), energystore (gRPC MasterData and, for a member's own metering points, `GET /participant`: it starts the
+  window at `registeredSince` only for status ACTIVE or INACTIVE without an activation date; a metering point that is
+  not active yet (INIT, NEW) has no window, so a requested date opens none). billing and `base.billing_masterdata` do
+  not read it.
+- v3 reads `registeredSince` as a fallback for a missing `activeSince` without checking the state
+  (EnergyAttribution, EnergyReportDataService): a follow-up in the v3 repository, not part of this change.
+
+### Fixed
+- **Process history: page size and end of the range** (tracking backend 261128-mm2, pre-existing). The page size
+  (`ps`) never reached the SQL (goqu datasets are immutable, the `Limit` result was dropped): the query always read
+  the whole range and cut the page in Go. It is now a SQL `LIMIT`. The end of the range is now exclusive
+  (`date < end`) instead of `BETWEEN`: web already sends the day after the last day as end, so a message at exactly
+  00:00 of that day no longer shows in two adjacent ranges. Response for web (`ps=0`) otherwise unchanged.
+  **Contract** `GET /process/history`: `end` is now exclusive; `ps` above 100000 is rejected with 400 (it reaches the
+  SQL as `LIMIT ps+1`). Caller: eegfaktura-web (sends whole days and `ps=0`, not affected).
+- **Process history: an unreadable message no longer fails the answer** (tracking backend 261128-mm4, pre-existing,
+  found in the review of #173). A history row whose `message` is no JSON object made `GET /process/history` answer
+  400 when it was the last row of the range; otherwise the row came with `"message": null`, as did a row with a
+  stored JSON `null`. Such rows are now left out of the answer and logged as a warning with tenant and conversation
+  id (not the message); the other rows are answered with 200. An empty object `{}` is answered as before.
+  An error while building the SQL is now returned instead of being overwritten.
+- **Process history: an error while building the INSERT of a history entry is returned** (pre-existing, related to
+  tracking backend 261128-mm4). `saveEdaHistory` overwrote the `ToSQL` error with the result of `Exec` on the empty
+  statement, so the error could get lost. With the history entries the backend writes this does not happen; no
+  test, goqu cannot be made to fail there with a valid entry.
+- **Process history: a message that cannot be written as JSON is logged and reported** (pre-existing, tracking
+  backend 261128-mm5, related to 261128-mm4). `SaveHistory` dropped the error of `json.Marshal` and returned
+  success, so the history entry went missing without a trace. It now logs the error with tenant and conversation id
+  and returns it; the EDA message handlers ignore the result as before.
+- **Master data import: hints in German, with row and column** (platform#279). The hints of the Excel import
+  (notification „Excel Stammdaten importiert“) were English and technical, e.g. „Does not fulfill requirements! Len
+  not equal 33. -> Not Included“. They now say in German what is wrong and name the row and column of the file, e.g.
+  „Zeile 12, Spalte „Zählpunkt“: Die Zählpunktnummer muss 33 Zeichen lang sein (gefunden: 31). Der Zählpunkt wurde
+  nicht importiert.“ The row is the row number in Excel (empty rows count). Kind, identifier and code of each hint
+  are unchanged; web shows the text as it is. Without a row: the summaries (members without direct debit type, with
+  a joining fee) and the duplicate member number (`W_PARTICIPANT_NR_DUP`, it names the column). Not changed: the
+  texts of errors when a member is saved (database layer) and the log lines. A metering point number of 33
+  characters that is not 33 bytes long (e.g. with „Ö“) gets its own hint about invalid characters; what the import
+  accepts is unchanged.
+- **Process history without a scan of the whole table** (platform#282). `base.processhistory` had no index besides
+  the primary key, so the page „Prozess History“ (`fetchEdaHistory`) and the answer to a revoke
+  (`FindHistoryMessage`, every ANTWORT_CCMS/ABLEHNUNG_CCMS) read the whole table. Two migrations, one index each,
+  built `CONCURRENTLY` (writes go on while it is built): `20261128120000` `processhistory_tenant_protocol_date_idx`
+  on `(tenant, protocol, date)` and `20261128120100` `processhistory_tenant_conversation_idx` on
+  `(tenant, "conversationId")`. No data change. **Operations (recommended: build them beforehand):** the
+  migration runs on start with `lock_timeout` 60 s, and `CREATE INDEX CONCURRENTLY` waits for every older snapshot
+  in the database (a running `pg_dump`, a long transaction on any table). After 60 s it aborts: an invalid index, a
+  dirty version, the pod restarts in a loop and the API is down (one replica, `Recreate`). So build both indexes
+  before the rollout per operator SQL, with the same statements as the two up files (outside a transaction; no
+  `lock_timeout` there), then check
+  `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid IN (to_regclass('base.processhistory_tenant_protocol_date_idx'), to_regclass('base.processhistory_tenant_conversation_idx'));`
+  — two rows, both `true`. An invalid prebuilt index is kept silently by `IF NOT EXISTS`: drop it with
+  `DROP INDEX CONCURRENTLY IF EXISTS …` and build it again. The migration then finds both and does nothing. If they
+  are built on start instead: check `pg_stat_activity` first for no long transaction and no `pg_dump`. Dirty
+  recovery: README, „Failed migration (dirty)“. Rollback: two down steps (README).
+
+### Documentation
+- **README: tables and views other services read.** New section under "Development": billing reads the view
+  `base.billing_masterdata`, eda-xp the table `base.eeg`, the registration (admin-backend) four tables of `base` —
+  with the columns each of them maps, so that a migration can check its readers first. No code change.
+
+## [1.22.0] – 2026-11-24
+
+### Added
+- **Bulk change: value from file** (konzept-massenaenderungen.md, Teil 2). New action `FROM_FILE` for
+  `MANDATE_REFERENCE` and `MANDATE_DATE`: the rule carries `values` (`participantNumber`, `value`; at most 5,000), one
+  value per member — for references or mandate dates that differ per member (e.g. a fixed text plus a four-digit
+  number). A member is matched by its number, trimmed and case-insensitive, otherwise exactly (`0007` is not `7`).
+  Members without a value stay unchanged (class `UNCHANGED_NOT_IN_FILE`, counter `unchangedNotInFile`); new errors
+  F7 (the number belongs to several members of the community) and F8 (the number has different values in the
+  file), counted like F5 only when the condition holds; `notFound` lists the numbers of the file without a member.
+  Reference and date are checked as before (F1, F2, F3; a date before 1900 is F3). admin reads the file (a fixed
+  template) in the browser and sends only number and value.
+- **Bulk change: blanks inside a mandate reference are allowed** (decision 24.11.2026: a community's bank takes
+  them; the web form accepts them already). Not at the start or end, still 1–35 characters of the SEPA set. New
+  hint H10 marks a hit whose written or effective reference has a blank: not every bank takes it.
+
+### Contract
+- `/bulkchange/preview` and `/apply` accept the action `FROM_FILE` with `values`; the answer has
+  `counts.unchangedNotInFile`, `notFound`, class `UNCHANGED_NOT_IN_FILE`, errors and skip reasons F7/F8 (all only
+  for `FROM_FILE`; the two fields are omitted when 0 or empty); hint H10. For the other mandate reference rules F1
+  now allows blanks inside (a copy „EEG 001“ was F1, now changed with H10; a direct debit run on „M 1“ gave H4, now
+  H10), and F2 also covers two hits of a run without direct debit. Fixtures
+  `api/testdata/bulkchange/*.file.*.json`. Caller: eegfaktura-admin (page „Massenänderung“, needs this backend
+  first: an older one answers 400 to `FROM_FILE`).
+
+### Fixed
+- **Bulk change: a fixed mandate date before 1900 is refused** (400, pre-existing since 1.21.0, review of #169): a
+  direct API call with `0000-01-01` passed the preview and failed on apply in Postgres (no year 0) with 6105.
+- **Bulk change: two hits of one run with the same new mandate reference are F2 whatever their direct debit type**
+  (konzept-massenaenderungen.md, Fachliche Logik 6). Before, only direct debit members counted: a run that sets the
+  references before switching „Kein SEPA“ to CORE could give two members the same new reference, which the later run
+  only showed as H4. (A new reference equal to the stored one of an unchanged member without direct debit is still
+  only checked once that member gets direct debit.)
+
+### Changed
+- **Bulk change body limit 1 MiB → 2 MiB** (5,000 file values plus 5,000 hits; error 6107 names the new limit).
+- **Import template `tests/261124-vorlage-import-stammdaten.xlsx`** replaces `260716-vorlage-import-stammdaten.xlsx`
+  (platform#268): the same columns plus `Einzugsart`, `MandatRef`, `MandatDat`, `Mitgliedstarif` and `Zp. Tarifname`,
+  each with a hint in row 5; sample row with `CORE` and a mandate date. The user guide links this file. The import
+  itself is unchanged (columns are matched by header name, older templates keep working);
+  `Test_transformExcelData_shippedTemplate` reads the new file and also checks the mandate columns.
+
+## [1.21.0] – 2026-11-24
+
+### Added
+- **Bulk change of master data for the VFEEG support** (konzept-massenaenderungen.md, eegfaktura-admin page
+  „Massenänderung“). One rule on one community: direct debit type, mandate reference (copy from the member number,
+  optionally with fixed text before/after, or clear), mandate date, member tariff, metering point tariff (per
+  direction). Mandatory preview with old → new value per hit, errors F1–F6 (hit not changed) and hints H1–H9,
+  L1–L3; apply in one transaction, only the previewed hits whose old and new value still match. A mandate reference
+  must be unique among the direct debit members of all communities with the same creditor id (compared without
+  blanks and case). Members get `lastModifiedBy`/`lastModifiedDate`, metering points `modifiedBy`/`modifiedAt` from
+  the token's user. No migration, no new table, no EDA message, no mail; `base.billing_masterdata` and gRPC are
+  unchanged.
+- **Excel master data import: member and metering point tariffs** (platform#268). New optional columns named as in
+  the master data export: `Mitgliedstarif` (member tariff) and `Zp. Tarifname` (metering point tariff). The name is
+  looked up among the community's active tariffs (latest version, not archived), case-insensitive and without
+  surrounding blanks; the type must fit: `EEG` for the member, `VZP` for a consumption and `EZP` for a generation
+  metering point. An empty cell or a missing column imports no tariff, as before. An unknown name, a tariff of
+  another type or several active tariffs of that name and type import the member or metering point without this
+  tariff, with a hint in the import message (`W_TARIFF_UNKNOWN`, `W_TARIFF_TYPE`, `W_TARIFF_AMBIGUOUS`). The member
+  tariff is the first non-empty `Mitgliedstarif` cell of the member's rows; a different name on a later row is
+  ignored with a hint (`W_TARIFF_CONFLICT`). An existing member (matched by name) keeps its member tariff, a filled
+  `Mitgliedstarif` cell is then reported as ignored (`W_TARIFF_MEMBER_EXISTS`, the name is not looked up); its new
+  metering points get the metering point tariff. Billing charges the joining fee of a member tariff with the
+  member's first energy billing, so an imported member with such a tariff is charged the fee, also one who paid it
+  before the community moved, unless the fee is recorded as paid outside eegFaktura. The import message therefore
+  says once how many new members got a member tariff with a joining fee, and which tariffs (`W_TARIFF_JOINING_FEE`).
+
+### Contract
+- **New REST routes, realm role `superuser` only** (no admin access group; first routes of this kind, new wrapper
+  `ProtectSuperuser`): `GET /bulkchange/communities` (`tenant`, `name`, `rcNumber` of all communities),
+  `GET /bulkchange/tariffs` (active tariffs of the community in the header `tenant`, types EEG/VZP/EZP: `id`,
+  `name`, `type`, `joiningFee`),
+  `POST /bulkchange/preview` and `POST /bulkchange/apply` (community in the header `tenant`, rule in the body).
+  Caller: eegfaktura-admin from the browser via `/api/bulkchange/…` on the admin host (ingress rule in gitops,
+  platform, docker-compose — separate PRs). JSON contract and new error codes 6100–6108 (400 rule/request, 400
+  duplicate hit, 400 preview outdated, 404 unknown community, 409 locked, 500 failed with nothing changed, 403 apply
+  with a token without user name, 413 body over 1 MiB — about 6,500 hits of a member rule, 4,800 of the metering
+  point tariff —, 500 commit failed with outcome unknown): fixtures and README in `api/testdata/bulkchange/`.
+- **Archiving a tariff (`DELETE /eeg/tariff/{id}`) waits for a running bulk change of the community**: it now runs in
+  a transaction and first takes the tenant advisory lock of the bulk change (`pg_advisory_xact_lock`, two-key form);
+  a bulk change started while a tariff is archived gets 409. The wait is bounded (`lock_timeout` 130 s, just above
+  the 120 s limit of a bulk change): if it runs out, the route answers **409** with code **4003** and the error text
+  `Bulk change is running` (like 4002 `Tariff is currently used`: web shows the German text of its key
+  `E_4003_Bulk change is running`; new for EEG admins, before every error of the route was 400). A client that goes
+  away while the archive waits does not abort it. Otherwise the answers are unchanged.
+
+### Fixed
+- **Excel master data import: an empty `MandatRef` cell is stored as NULL** (W-261124-mm1, platform#268). An empty or
+  blank cell (or no column `MandatRef`) was stored as an empty text, which `base.billing_masterdata` took as the
+  mandate reference instead of falling back to the member number. Billing then always uses the member number as
+  mandate reference; the bank accepts it only if it is a valid SEPA mandate id (1–35 characters, no blanks or
+  umlauts) — otherwise fill `MandatRef`. A value is now stored without surrounding blanks.
+  Members imported earlier keep their empty text.
+- **Excel master data import: a blank `UmsatzsteuerNr` cell is stored as NULL** (platform#268). A cell with only
+  blanks was stored as such; billing took it as a VAT number and sent a producer a reverse charge or info document
+  instead of a credit note. A value is now stored without surrounding blanks. Only future imports: stored values
+  stay as they are.
+
+## [1.20.0] – 2026-11-16
+
+### Added
+- **Joining fee: the text on the invoice can be set in the tariff** (platform#260). New tariff field `joiningFeeText`
+  (JSON and column `base.tariff."joiningFeeText"`, text, not null, default „Beitrittsgebühr“). Existing tariffs get
+  „Beitrittsgebühr“, the text billing printed as a fixed text until now, so no invoice changes unless a community
+  changes the text. The server trims the text, replaces an empty or missing one by „Beitrittsgebühr“ and refuses
+  more than 80 characters, control, format or line separator characters, and characters outside Windows-1252 (400):
+  billing prints the PDF in Helvetica (WinAnsi), so emoji or e.g. Polish letters would not print. `golang.org/x/text`
+  (already in the module graph, v0.43.0) becomes a direct dependency for this check. An older web sends the tariff it
+  loaded back unchanged and keeps the text; only a tab loaded before this migration sends none, and saving there
+  sets the text to „Beitrittsgebühr“.
+
+### Contract
+- **`base.billing_masterdata` gets the column `tariff_joining_fee_text`** (text, last column, 80 columns now); view
+  `base.activeTariff` gets `"joiningFeeText"` as its last column. Reader: eegfaktura-billing, which reads the view with
+  `m.*`; an older billing ignores the new column. A billing that reads the column needs this migration first:
+  **deploy backend before billing.** Tariff JSON (`GET`/`POST …/tariff`, caller eegfaktura-web): new field
+  `joiningFeeText`, always filled in answers.
+- Migration `20261116090000_joining_fee_text`: adds the column (constant default, no table rewrite) and replaces both views
+  (`CREATE OR REPLACE`, columns only appended). Down restores the views and keeps the column with its values;
+  but a tariff saved by the older image in between gets a new version with „Beitrittsgebühr“, so a changed text is
+  kept only for tariffs nobody edits during a rollback. Recovery and rollback rows are in the README.
+
+## [1.19.0] – 2026-11-14
+
+### Changed
+- Dependabot (Docker base images): no more major updates (legacy system, replaced by v3 in the medium term; majors
+  only for security reasons, decision 23.10.2026), patch and minor updates come in one weekly grouped PR, new versions
+  only after a 7-day cooldown. `golang` stays on 1.26 (1.27 is a minor for Dependabot). Security updates for the
+  language ecosystems are unaffected.
+
+### Security
+- **excelize 2.11.1** (Dependabot alert 39, CVE-2026-107223, high): a crafted workbook with an unbounded `<col max>`
+  could hang the process or exhaust its memory when a column is touched; the master data import reads uploaded
+  workbooks. Was a pre-release commit of 2.11.1 (2026-10-03); 2.11.1 was released 2026-11-02. It raises the indirect
+  modules it requires: golang.org/x/net 0.62.0, x/crypto 0.58.0, x/sync 0.24.0, x/sys 0.49.0, x/text 0.43.0,
+  x/tools 0.51.0, richardlehane/mscfb 1.0.9, xuri/efp (2026-09-24), all published at least 7 days ago.
+
+### Contract
+- **`revokemeters` reads `reason`, not `to`, and has four new 400 answers.** The only caller is eegfaktura-web
+  (`eeg.service.ts`), whose body already uses the key `reason` (its value was never filled, fixed in
+  eegfaktura/eegfaktura-web#245); `to` is no longer read. New error codes (body `{"error":{"code","error","message"}}`):
+  **5011** the reason is longer than 50 characters; **5012** a metering point does not belong to the member `{pid}` or
+  has no grid operator, or no metering point is selected; **5013** a metering point has no active entry of the member; **5014** the consent end (`from`)
+  is missing. In every case nothing is sent; the `message` is the German text for the user.
+  The web shows them readable (eegfaktura/eegfaktura-web#245). Downstream eda-xp writes the reason to CMRevoke as
+  ReasonKey 0 + Reason (eegfaktura/eegfaktura-eda-xp#59).
+
+### Fixed
+- **A revoke only reaches metering points of the member in the path** (pre-existing, found in the review of
+  eegfaktura/eegfaktura-backend#127). `POST /meteringpoint/{pid}/revokemeters` revoked any active metering point of
+  the community named in the body, whichever member it belonged to. Now every metering point must belong to `{pid}`,
+  otherwise 400, code 5012 „Mindestens ein Zählpunkt gehört nicht zu diesem Mitglied.“ — the same answer for an
+  unknown number. After an owner change the old member's entry still belongs to the old member, but the active entry
+  is the new member's: such a request no longer revokes the new member's consent. If any requested metering point has
+  no active entry of the member, the whole request is refused with 400, code 5013 „Mindestens ein Zählpunkt hat keine
+  aktive Datenfreigabe dieses Mitglieds.“ and nothing is sent — no partial revoke and no success the user would
+  misread. The grid operator of every metering point is checked before the first send, too: without one the request
+  is refused with 400, code 5012 „Für den Zählpunkt … ist kein Netzbetreiber hinterlegt.“ (before, the revokes for the
+  metering points before it went out and the answer was 500).
+- **A revoke without consent end is refused** (pre-existing, found in the review of eegfaktura/eegfaktura-backend#127).
+  `revokemeters` without `from` (or with 0 or less) used to send CMRevoke with ConsentEnd 01.01.1970; it now answers
+  400, code 5014 „Das Ende der Datenfreigabe fehlt.“. The web always sends `from`.
+- **A revoke without any metering point answers 400** (pre-existing, found in the review of
+  eegfaktura/eegfaktura-backend#127): it answered 500, code 3100 „no Meter selected“, and logged an error; now 400,
+  code 5012 „Es ist kein Zählpunkt ausgewählt.“. The web always sends at least one.
+- **The optional reason of a revoke (`POST /meteringpoint/{pid}/revokemeters`) reaches eda-xp** (revoke reason,
+  2026-10-30). The handler read it from the JSON key `to`, which no caller sends, so the reason was always empty. It
+  now reads `reason` (the key eegfaktura-web sends) and cleans it like a mail subject: control characters (also line
+  breaks and tabs) become a space, format characters (U+200B, U+FEFF, U+202E …) and characters XML 1.0 does not allow
+  (U+FFFE, U+FFFF) are dropped, runs of white space become one space, the ends are trimmed — the same cleaning as
+  eda-xp; blank = no reason. More than 50 characters are refused with 400 and the new code 5011 („Die Begründung
+  ist zu lang (höchstens 50 Zeichen).“) instead of being cut — 50 is the length of `Reason` in CMRevoke. Logged once at warn, without the text. The reason goes out
+  as before in the existing MQTT field `reason` of `eda/request` (no new field).
+  **Where the reason is stored from now on (user decision 2026-10-30: allowed):** eda-xp echoes the sent request back
+  on its protocol topic, and the backend stores that echo in the EDA process history (`db.SaveHistory`), so the reason
+  text now lands in the stored history; eda-xp also keeps it in its conversation store. Before, both held no reason
+  because none was ever sent. The web asks not to enter personal data in the field.
+- **A community registered without a description loads again** (pre-existing, found while bringing
+  eegfaktura/eegfaktura-docker-compose to the production images): the admin portal allows an empty description, which
+  was stored as NULL; `GET /api/eeg` then failed with 400 („converting NULL to string is unsupported“) and the web could
+  not open the community. An empty description is now stored as an empty text. Communities already stored with NULL
+  need `UPDATE base.eeg SET description = '' WHERE description IS NULL` (none expected in production; check first).
 
 ## [1.18.0] – 2026-11-10
 

@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"testing"
 
-	"at.ourproject/vfeeg-backend/logging/logtest"
+	"at.ourproject/vfeeg-backend/logging/logcapture"
 	"at.ourproject/vfeeg-backend/model"
-	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/guregu/null.v4"
@@ -57,10 +55,13 @@ func TestPodList_onlyForTheReceivingRcNumber(t *testing.T) {
 
 	// the other RC number sends a list for this community id: dropped, logged with event.action and the community id
 	// (eegfaktura-dev#56 #12)
-	logged := logtest.Capture(t, func(w io.Writer) { logrus.SetOutput(w) })
+	logged := logcapture.JSON(t)
 	podList("RC000072", "RC000072202611050000000000000000001")
-	assert.Contains(t, logged.String(), "event.action=eda.podlist.foreign_community")
-	assert.Contains(t, logged.String(), "ecId="+ecId)
+	foreign := loggedAction(t, logged, "eda.podlist.foreign_community")
+	require.Len(t, foreign, 1, logged.String())
+	assert.Equal(t, "warn", foreign[0]["log.level"])
+	assert.Equal(t, "RC000072", foreign[0]["tenant.id"])
+	assert.Equal(t, ecId, foreign[0]["ecId"])
 	status, code, zone := state()
 	assert.Equal(t, "INIT", status)
 	assert.Equal(t, null.String{}, code)

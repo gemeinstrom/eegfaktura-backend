@@ -13,8 +13,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// A test mail the mail server did not confirm in time was probably sent anyway: the answer (504)
-// says so instead of "could not be sent"; a real failure keeps its 502 and text.
+// A test mail without a known result (mail server answered 202 "unconfirmed", or no answer in time) is
+// answered 504 with the matching notice instead of "could not be sent"; a real failure keeps its 502 and text.
 func TestMailTemplates_TestMailUnconfirmed(t *testing.T) {
 	c := newMailTemplateClient(t)
 	send := func(code int) map[string]string {
@@ -24,9 +24,12 @@ func TestMailTemplates_TestMailUnconfirmed(t *testing.T) {
 		return decode[map[string]string](t, w)
 	}
 
+	c.sendErr = fmt.Errorf("%w (SMTP unconfirmed)", services.ErrMailUnconfirmed)
+	assert.Equal(t, "Der Mailserver hat den Versand nicht rechtzeitig bestätigt. Die Mail ist sehr wahrscheinlich angekommen – es ist nichts zu tun. Nur wenn der Empfänger sie nicht erhalten hat: erneut senden.", send(http.StatusGatewayTimeout)["message"])
+
 	timeout := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
-	c.sendErr = fmt.Errorf("%w (%w)", services.ErrMailUnconfirmed, timeout)
-	assert.Equal(t, "Zeitüberschreitung – die Mail wurde vermutlich trotzdem verschickt. Vor einem erneuten Versand bitte beim Empfänger nachfragen.", send(http.StatusGatewayTimeout)["message"])
+	c.sendErr = fmt.Errorf("%w (%w)", services.ErrMailUnknown, timeout)
+	assert.Equal(t, "Der Mailserver hat nicht rechtzeitig geantwortet. Ob die Mail verschickt wurde, ist unklar – bitte beim Empfänger nachfragen und sie nur erneut senden, wenn sie nicht angekommen ist.", send(http.StatusGatewayTimeout)["message"])
 
 	c.sendErr = errors.New("mailbox unavailable")
 	assert.Equal(t, "Die Testmail konnte nicht verschickt werden.", send(http.StatusBadGateway)["message"])

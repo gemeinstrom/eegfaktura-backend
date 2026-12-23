@@ -124,8 +124,8 @@ func (h *MailTemplateHandler) test() middleware.JWTHandlerFunc {
 			bytes.NewBufferString(rendered.Html), rendered.Inline, rendered.Attachment); err != nil {
 			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Log(services.MailErrorLevel(err), "mail template: test mail failed")
 			code, msg := http.StatusBadGateway, "Die Testmail konnte nicht verschickt werden."
-			if errors.Is(err, services.ErrMailUnconfirmed) {
-				code, msg = http.StatusGatewayTimeout, services.ErrMailUnconfirmed.Error()
+			if text, ok := services.UnconfirmedMailText(err); ok {
+				code, msg = http.StatusGatewayTimeout, text
 			}
 			respondWithJSON(w, code, map[string]string{"message": msg})
 			return

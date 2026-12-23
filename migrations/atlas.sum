@@ -1,4 +1,4 @@
-h1:rfDnFb2KQCxEldx7UvwbPbH7JXEhU6yaRvHIV572zMU=
+h1:dVHWSZ2DeH5Qg+tG9MOUqb8gvP8z0CYlNpblccsieR8=
 20250603103206_activeMeterView.up.sql h1:QqDAR7Nl5WLFKtq2iweipOO4Tex62hfdWWoyAeqEyeg=
 20250603150318_create_views.up.sql h1:2XjI3rEmMfiucybCBwxzWKEkFoCODxO0IhG83++K+bU=
 20250604162024_init_grid_operators.up.sql h1:5fUr6r6VkNxuNbKfknygkM542PTZSy+A/47jNsXqcuU=
@@ -18,3 +18,8 @@ h1:rfDnFb2KQCxEldx7UvwbPbH7JXEhU6yaRvHIV572zMU=
 20261105120000_settlement_interval_change.up.sql h1:L/enRAs7nWkKoMzZlf1BF5pVVnP5Wfos/2oe478kU5o=
 20261106090000_billing_masterdata_eeg_area.up.sql h1:MfpzrkqmVNGhJ1jzpLybbO0gMt9wltl57rvNflokHO8=
 20261106100000_ec_zone_level_tech_fuel_code.up.sql h1:uLgmC1wplPkjIFbxQ5XiAYv6lpuvwOCegyfRQVT4WcM=
+20261116090000_joining_fee_text.up.sql h1:ZGepws5OsNWGDz2CuCLN2lNtDf3OOvsgrRml+9wXwro=
+20261128120000_processhistory_tenant_protocol_date_index.up.sql h1:T5MmYmsWn24H0cGDDmb4+mJyPfmHiXW7AhA4ZCHVIt8=
+20261128120100_processhistory_tenant_conversation_index.up.sql h1:JK5Dpo0o7nWWjXNb5zV2V5w5xGM2T7HjwuL4h58KQG0=
+20261130090000_billing_masterdata_eeg_legal.up.sql h1:TvqEUeCFK7cmvB/x0RBvreEAZWPTBi7ci3x5vXPwfQU=
+20261212120000_meteringpoint_gap.up.sql h1:WPwGJw4oSCjImj6Kbkms/Bw8Y/ZrzpHPYcNuAatAuY0=

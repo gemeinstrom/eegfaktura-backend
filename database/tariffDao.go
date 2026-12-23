@@ -20,7 +20,7 @@ type TariffRepository interface {
 	GetTariff(ctx context.Context, tenant string) ([]model.Tariff, error)
 	GetTariffNameMap(ctx context.Context, tenant string) (map[string]string, error)
 	AddTariff(ctx context.Context, tenant, user string, tariff *model.Tariff) error
-	ArchiveTariff(tenant string, id string) error
+	ArchiveTariff(ctx context.Context, tenant string, id string) error
 	GetTariffHistory(ctx context.Context, tenant, id string) ([]model.Tariff, error)
 }
 
@@ -36,8 +36,8 @@ func (db *sqlDatabase) AddTariff(ctx context.Context, tenant, user string, tarif
 	return AddTariff(ctx, db.db, tenant, user, tariff)
 }
 
-func (db *sqlDatabase) ArchiveTariff(tenant string, id string) error {
-	return archiveTariff(db.db, tenant, id)
+func (db *sqlDatabase) ArchiveTariff(ctx context.Context, tenant string, id string) error {
+	return archiveTariff(ctx, db.db, tenant, id, archiveLockTimeout)
 }
 
 func (db *sqlDatabase) GetTariffHistory(ctx context.Context, tenant, id string) ([]model.Tariff, error) {
@@ -53,7 +53,7 @@ func (db *sqlDatabase) GetTariffHistory(ctx context.Context, tenant, id string) 
 	}
 
 	tariffHistory := []model.Tariff{}
-	err = db.db.Select(&tariffHistory, stmt)
+	err = db.db.SelectContext(ctx, &tariffHistory, stmt)
 	if (err != nil) || len(tariffHistory) == 0 {
 		log.WithContext(ctx).Errorf("GetTariffHistory err: %v", err)
 		return []model.Tariff{}, model.ErrGetTariff(err)
@@ -70,9 +70,9 @@ var pgDialect = goqu.Dialect("postgres")
 
 func GetTariff(ctx context.Context, db *sqlx.DB, tenant string) ([]model.Tariff, error) {
 	var tariff []model.Tariff
-	err := db.Select(&tariff, `SELECT id, name, "billingPeriod", "useVat", "vatInPercent", "accountNetAmount", "accountGrossAmount", "participantFee", "baseFee", "businessNr", version, type, "centPerKWh", discount, "freeKWh", "meteringPointFee", "meteringPointVat", "useMeteringPointFee", "vatSupplementaryText", `+
+	err := db.SelectContext(ctx, &tariff, `SELECT id, name, "billingPeriod", "useVat", "vatInPercent", "accountNetAmount", "accountGrossAmount", "participantFee", "baseFee", "businessNr", version, type, "centPerKWh", discount, "freeKWh", "meteringPointFee", "meteringPointVat", "useMeteringPointFee", "vatSupplementaryText", `+
 		`"useTimeTariff", "timeTariff1Active", "timeTariff1Name", "timeTariff1From", "timeTariff1To", "timeTariff1CentPerKWh", "timeTariff2Active", "timeTariff2Name", "timeTariff2From", "timeTariff2To", "timeTariff2CentPerKWh", `+
-		`"joiningFee", "joiningFeeUseVat", "joiningFeeVatInPercent" `+
+		`"joiningFee", "joiningFeeUseVat", "joiningFeeVatInPercent", "joiningFeeText" `+
 		`FROM base.activetariff WHERE tenant = $1`, tenant)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		log.WithContext(ctx).WithField("tenant", tenant).Errorf("Error Query Tariff! %s", err.Error())
@@ -124,32 +124,46 @@ func GetTariffNameMap(ctx context.Context, db *sqlx.DB, tenant string) (map[stri
 // not prevented, and the paths that assign a tariff to a member or metering point do not check its status
 // (known gap). 0 updated rows are told apart by a follow-up read: the tariff exists → in use, otherwise
 // ErrUpdateTariff "unknown tariff".
-func archiveTariff(db *sqlx.DB, tenant string, id string) error {
-	// todo: use goqu for sql statement creation
-	res, err := db.Exec(`UPDATE base.tariff SET status = 'ARCHIVED', "lastModifiedDate" = 'now()'
-		WHERE tenant = $1 AND id = $2
-		AND NOT EXISTS (SELECT 1 FROM base.participant WHERE tenant = $1 AND "tariffId" = $2)
-		AND NOT EXISTS (SELECT 1 FROM base.meteringpoint WHERE tenant = $1 AND tariff_id = $2 AND flag = $3)`,
-		tenant, id, model.F_ASSIGNED)
-	if err != nil {
-		return model.ErrUpdateTariff(err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return model.ErrUpdateTariff(err)
-	}
-	if n > 0 {
-		return nil
-	}
+//
+// Before the UPDATE it waits for the tenant lock of the bulk change (konzept-massenaenderungen.md E4): a running
+// bulk change may be assigning this tariff, the UPDATE then sees its committed state (READ COMMITTED: a fresh
+// snapshot per statement). A bulk change started meanwhile gets 409. The wait is bounded (lockTimeout, archiveLockTimeout in service);
+// when it runs out, ErrTariffLocked (409). Single assignments in web do not take
+// the lock (#106).
+//
+// Like AddTariff without the cancel of the request: a client that goes away while archiveTariff waits does not
+// abort it (the wait stays bounded by the lock timeout), so the answer the client may still get is the result.
+func archiveTariff(ctx context.Context, db *sqlx.DB, tenant, id, lockTimeout string) error {
+	ctx = context.WithoutCancel(ctx)
+	return inTx(ctx, db, func(tx *sqlx.Tx) error {
+		if err := waitBulkTenantLock(ctx, tx, tenant, lockTimeout); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE base.tariff SET status = 'ARCHIVED', "lastModifiedDate" = 'now()'
+			WHERE tenant = $1 AND id = $2
+			AND NOT EXISTS (SELECT 1 FROM base.participant WHERE tenant = $1 AND "tariffId" = $2)
+			AND NOT EXISTS (SELECT 1 FROM base.meteringpoint WHERE tenant = $1 AND tariff_id = $2 AND flag = $3)`,
+			tenant, id, model.F_ASSIGNED)
+		if err != nil {
+			return model.ErrUpdateTariff(err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return model.ErrUpdateTariff(err)
+		}
+		if n > 0 {
+			return nil
+		}
 
-	var exists bool
-	if err = db.Get(&exists, `SELECT EXISTS (SELECT 1 FROM base.tariff WHERE tenant = $1 AND id = $2)`, tenant, id); err != nil {
-		return model.ErrGetTariff(err)
-	}
-	if exists {
-		return model.ErrTariffUtilized(ErrTariffUtilized)
-	}
-	return model.ErrUpdateTariff(errors.New("unknown tariff"))
+		var exists bool
+		if err = tx.GetContext(ctx, &exists, `SELECT EXISTS (SELECT 1 FROM base.tariff WHERE tenant = $1 AND id = $2)`, tenant, id); err != nil {
+			return model.ErrGetTariff(err)
+		}
+		if exists {
+			return model.ErrTariffUtilized(ErrTariffUtilized)
+		}
+		return model.ErrUpdateTariff(errors.New("unknown tariff"))
+	})
 }
 
 func AddTariff(ctx context.Context, db *sqlx.DB, tenant, user string, tariff *model.Tariff) error {
@@ -199,7 +213,6 @@ func AddTariff(ctx context.Context, db *sqlx.DB, tenant, user string, tariff *mo
 		}
 		_, err = tx.Exec(stmt)
 		if err != nil {
-			log.WithContext(ctx).WithError(err).WithField("SQL", "INSERT").Error("SQL statement failed")
 			return model.ErrUpdateTariff(err)
 		}
 

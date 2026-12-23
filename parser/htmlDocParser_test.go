@@ -452,7 +452,7 @@ func TestManualSending(t *testing.T) {
 		},
 		Contact: model.ContactInfo{
 			Phone: null.String{},
-			Email: null.StringFrom("obermueller.peter@gmail.com"),
+			Email: null.StringFrom("max.mustermann@example.at"),
 		},
 		BillingAddress:  model.Address{},
 		ResidentAddress: model.Address{},

@@ -13,23 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-//func init() {
-//	viper.Set("services.mail-server", "localhost:9092")
-//}
-//
-//func TestSendMail(t *testing.T) {
-//	var b bytes.Buffer
-//	b.WriteString("Hallo")
-//	b.WriteString("Jürgen")
-//
-//	err := SendMail("tenant", "obermueller.peter@gmail.com", "Ihre Anmeldung", &b, nil, nil)
-//	require.NoError(t, err)
-//}
-
-func TestSendMail(t *testing.T) {
-
-}
-
 func TestRegisterEeg(t *testing.T) {
 	service := &RegisterService{}
 	eeg := &protobuf.RegisterEegRequest{
@@ -57,7 +40,11 @@ func TestRegisterEeg(t *testing.T) {
 		Online:             false,
 	}
 
-	service.Register(context.Background(), eeg)
+	// the database of this package is not initialised: the registration fails with 500 and an error
+	reply, err := service.Register(context.Background(), eeg)
+	assert.Error(t, err)
+	require.NotNil(t, reply)
+	assert.Equal(t, uint32(500), reply.Status)
 }
 
 // The contract with admin-backend (register.proto GRID_AREA, platform#229): every enum value is a known community
@@ -93,15 +80,22 @@ func TestRegisterReply(t *testing.T) {
 }
 
 // Pre-existing (review of backend#147): an allocation, settlement interval or legal form this backend does not know arrived as its
-// number ("2", "4", "3") and was stored. Refused with reply status 400 and no gRPC error, before the database.
+// number ("2", "4", "3"). Since
+// platform#287 the legal form 3 is "keine", so the test takes 4 as the unknown one. and was stored. Refused with reply status 400 and no gRPC error, before the database.
 func TestRegisterEegRefusesUnknownEnums(t *testing.T) {
 	for name, req := range map[string]*protobuf.RegisterEegRequest{
 		"allocation": {Tenant: "TE000047", RcNumber: "TE000047", Area: protobuf.RegisterEegRequest_LOCAL, Allocation: 2},
 		"settlement": {Tenant: "TE000047", RcNumber: "TE000047", Area: protobuf.RegisterEegRequest_LOCAL, SettelmentInterval: 4},
-		"legal":      {Tenant: "TE000047", RcNumber: "TE000047", Area: protobuf.RegisterEegRequest_LOCAL, Legal: 3},
+		"legal":      {Tenant: "TE000047", RcNumber: "TE000047", Area: protobuf.RegisterEegRequest_LOCAL, Legal: 4},
 	} {
 		r, err := (&RegisterService{}).Register(context.Background(), req)
 		assert.NoError(t, err, name)
 		assert.Equal(t, uint32(400), r.GetStatus(), name)
 	}
+}
+
+// platform#287: legal form "keine" (GEA, P2P) is known and stored under that name.
+func TestRegisterEegKnowsLegalFormKeine(t *testing.T) {
+	assert.True(t, knownEnum(protobuf.RegisterEegRequest_EEG_LEGAL_name, 3))
+	assert.Equal(t, "keine", protobuf.RegisterEegRequest_EEG_LEGAL(3).String())
 }

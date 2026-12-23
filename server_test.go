@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"at.ourproject/vfeeg-backend/api"
 	"at.ourproject/vfeeg-backend/api/middleware"
 	"at.ourproject/vfeeg-backend/database/dbmock"
 	"at.ourproject/vfeeg-backend/logging"
@@ -33,8 +34,7 @@ func TestLogLevelDefaultsToInfo(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// accessLines sends requests through the real router (InitRouters + InitGraphQL,
-// wrapped in AccessLog as in StartServer) and returns the access lines.
+// accessLines sends requests through the real router (served) and returns the access lines.
 func accessLines(t *testing.T, claims *middleware.PlatformClaims, reqs ...*http.Request) []map[string]any {
 	t.Helper()
 	var out []map[string]any
@@ -46,23 +46,30 @@ func accessLines(t *testing.T, claims *middleware.PlatformClaims, reqs ...*http.
 	return out
 }
 
-// logLines is accessLines without the filter: every line logged.
-func logLines(t *testing.T, claims *middleware.PlatformClaims, reqs ...*http.Request) []map[string]any {
+// served is the real router (InitRouters + InitGraphQL on a mock database) wrapped as in
+// StartServer (api.HTTPHandler, without CORS); every token verifies to claims.
+func served(t *testing.T, claims *middleware.PlatformClaims) http.Handler {
 	t.Helper()
 	orig := middleware.VerifyTokenClaims
 	t.Cleanup(func() { middleware.VerifyTokenClaims = orig })
 	middleware.VerifyTokenClaims = func(context.Context, string) (*middleware.PlatformClaims, error) {
 		return claims, nil
 	}
-	buf := logtest.Capture(t, func(w io.Writer) {
-		logging.Setup(w, logging.Config{Level: slog.LevelInfo, JSON: true, Version: "test"})
-	})
-
 	db, _, err := dbmock.New()
 	require.NoError(t, err)
 	r := InitRouters(db)
 	InitGraphQL(r)
-	h := logging.AccessLog(r)
+	return api.HTTPHandler(r)
+}
+
+// logLines is accessLines without the filter: every line logged.
+func logLines(t *testing.T, claims *middleware.PlatformClaims, reqs ...*http.Request) []map[string]any {
+	t.Helper()
+	buf := logtest.Capture(t, func(w io.Writer) {
+		logging.Setup(w, logging.Config{Level: slog.LevelInfo, JSON: true, Version: "test"})
+	})
+
+	h := served(t, claims)
 	for _, req := range reqs {
 		h.ServeHTTP(httptest.NewRecorder(), req)
 	}
@@ -99,6 +106,7 @@ func TestAccessLine_ThroughRouter(t *testing.T) {
 	rest := ls[0]
 	assert.Equal(t, "GET", rest["http.request.method"])
 	assert.Equal(t, "/eeg/tariff/{id}", rest["http.route"])
+	assert.Equal(t, map[string]any{"id": "4711"}, rest["http.route_params"])
 	assert.Equal(t, "TE100100", rest["tenant.id"])
 	assert.Equal(t, "at.ourproject.vfeeg.web", rest["client.id"])
 	assert.Equal(t, "eegfaktura-backend", rest["service.name"])
@@ -113,9 +121,13 @@ func TestAccessLine_ThroughRouter(t *testing.T) {
 	assert.EqualValues(t, 403, refused["http.response.status_code"])
 	assert.Equal(t, "refused", refused["event.outcome"])
 	assert.NotContains(t, refused, "tenant.id")
+	assert.Equal(t, map[string]any{"id": "4711"}, refused["http.route_params"])
 
 	// no user tracking: no name, e-mail, token, user agent or query value
-	// (generated values are left out: a random request id can contain "4711")
+	// (generated values are left out: a random request id can contain "4711";
+	// the route id is only in http.route_params, asserted above)
+	delete(rest, "http.route_params")
+	delete(refused, "http.route_params")
 	for _, l := range ls {
 		delete(l, "request.id")
 		delete(l, "event.duration")

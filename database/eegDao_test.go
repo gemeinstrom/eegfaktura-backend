@@ -175,27 +175,6 @@ func TestUpdateEegPartial(t *testing.T) {
 	require.NoError(t, err)
 	err = decoder.Decode(input)
 
-	//type Family struct {
-	//	LastName string
-	//}
-	//type Location struct {
-	//	City string
-	//}
-	//type Person struct {
-	//	Family    `mapstructure:",squash"`
-	//	Location  `mapstructure:",squash"`
-	//	FirstName string
-	//}
-	//
-	//input := map[string]interface{}{
-	//	"FirstName": "Mitchell",
-	//	"LastName":  "Hashimoto",
-	//	"City":      "San Francisco",
-	//}
-	//
-	//var result Person
-	//err := mapstructure.Decode(input, &result)
-
 	assert.NoError(t, err)
 
 	fmt.Printf("%+v\n", result)

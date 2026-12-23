@@ -210,29 +210,42 @@ func TestInactiveMail(t *testing.T) {
 		// a real failure keeps its text
 		n := lastNotification("TI000116")
 		assert.Contains(t, n, `"message":"smtp down"`)
-		assert.NotContains(t, n, "Zeitüberschreitung")
+		assert.NotContains(t, n, "nicht rechtzeitig bestätigt")
 	})
 
-	t.Run("mail server answers too late: the notification says the mail was most likely delivered", func(t *testing.T) {
+	t.Run("mail server answers 202 unconfirmed: the notification says the mail was most likely delivered", func(t *testing.T) {
 		const mLate = "AT0030000000000000000000000116008"
 		meter(mLate, "a1160000-0000-0000-0000-000000000001", "TI000116", "ACTIVE", "C-LATE", "CONSUMPTION")
-		timeout := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
-		mails := captureInactiveMails(t, fmt.Errorf("%w (%w)", services.ErrMailUnconfirmed, timeout))
+		mails := captureInactiveMails(t, fmt.Errorf("%w (SMTP unconfirmed)", services.ErrMailUnconfirmed))
 		handle(responseMsg(model.EBMS_AUFHEBUNG_CCMI, model.CM_REV_IMP, "ti000116", mLate, "C-LATE", "1099"))
 		assert.Len(t, *mails, 1)
 		n := lastNotification("TI000116")
-		assert.Contains(t, n, `"message":"Zeitüberschreitung – die Mail wurde vermutlich trotzdem verschickt. Vor einem erneuten Versand bitte beim Empfänger nachfragen."`)
+		assert.Contains(t, n, `"message":"Der Mailserver hat den Versand nicht rechtzeitig bestätigt. Die Mail ist sehr wahrscheinlich angekommen – es ist nichts zu tun. Nur wenn der Empfänger sie nicht erhalten hat: erneut senden."`)
 		assert.Contains(t, n, `"message_code":"W_MAIL_UNCONFIRMED"`)
 		assert.Contains(t, n, `"metering_point":"`+mLate+`"`)
+		assert.NotContains(t, n, "SMTP unconfirmed")
+	})
+
+	t.Run("mail server answers too late: the notification says the result is unclear", func(t *testing.T) {
+		const mUnknown = "AT0030000000000000000000000116010"
+		meter(mUnknown, "a1160000-0000-0000-0000-000000000001", "TI000116", "ACTIVE", "C-UNKNOWN", "CONSUMPTION")
+		timeout := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+		mails := captureInactiveMails(t, fmt.Errorf("%w (%w)", services.ErrMailUnknown, timeout))
+		handle(responseMsg(model.EBMS_AUFHEBUNG_CCMI, model.CM_REV_IMP, "ti000116", mUnknown, "C-UNKNOWN", "1099"))
+		assert.Len(t, *mails, 1)
+		n := lastNotification("TI000116")
+		assert.Contains(t, n, `"message":"Der Mailserver hat nicht rechtzeitig geantwortet. Ob die Mail verschickt wurde, ist unklar – bitte beim Empfänger nachfragen und sie nur erneut senden, wenn sie nicht angekommen ist."`)
+		assert.Contains(t, n, `"message_code":"W_MAIL_UNCONFIRMED"`)
+		assert.Contains(t, n, `"metering_point":"`+mUnknown+`"`)
 		assert.NotContains(t, n, "DeadlineExceeded")
 	})
 
-	t.Run("GEA: a mail the server did not confirm is not sent again for the second tenant", func(t *testing.T) {
+	t.Run("GEA: a mail without a known result is not sent again for the second tenant", func(t *testing.T) {
 		const mGeaLate = "AT0030000000000000000000000116009"
 		meter(mGeaLate, "a1160000-0000-0000-0000-000000000003", "GI000116-001", "ACTIVE", "C-GEA-LATE", "CONSUMPTION")
 		meter(mGeaLate, "a1160000-0000-0000-0000-000000000004", "GI000116-002", "ACTIVE", "C-GEA-LATE", "CONSUMPTION")
 		timeout := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
-		mails := captureInactiveMails(t, fmt.Errorf("%w (%w)", services.ErrMailUnconfirmed, timeout))
+		mails := captureInactiveMails(t, fmt.Errorf("%w (%w)", services.ErrMailUnknown, timeout))
 		handle(responseMsg(model.EBMS_AUFHEBUNG_CCMI, model.CM_REV_IMP, "gi000116", mGeaLate, "C-GEA-LATE", "1099"))
 		assert.Len(t, *mails, 1)
 	})

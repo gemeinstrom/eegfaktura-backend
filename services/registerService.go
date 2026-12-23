@@ -66,7 +66,6 @@ func (r *RegisterService) Register(ctx context.Context, eeg *protobuf.RegisterEe
 		Optionals: model.Optionals{
 			Website: getOptionalField(eeg.Web),
 		},
-		//Periods:       nil,
 		Online:        eeg.Online,
 		ContactPerson: null.StringFrom(eeg.EegOwner),
 	}

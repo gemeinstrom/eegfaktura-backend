@@ -1,0 +1,10 @@
+{
+  "items": [
+    {"participantId": "d4450000-0000-4000-8000-000000000001",
+     "expectedOld": "9fb475420a1430a272fb5d51f369fd03ee55fb974e48906f6a605d5a1b048657",
+     "expectedNew": "238ab549ea39a43810d120f6e73bde279dfc0f0c2325d9d80f3b4aa24904b64a"},
+    {"participantId": "d4450000-0000-4000-8000-000000000004",
+     "expectedOld": "eb015354abf6771f16ed9081f108f9ec5638e3edabafda6a481097ffcb53639e",
+     "expectedNew": "f059dbc8057d22d8d39a531b9509a318bdd3a802ae3bff705e71902ec2938082"}
+  ]
+}

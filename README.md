@@ -38,7 +38,7 @@ golang-migrate + Atlas · Eclipse Paho (MQTT) · Keycloak/OIDC (JWT) · Viper ·
    ```bash
    go mod download
    ```
-3. Generate the gRPC code and the registration model (not tracked; protoc must be on the `PATH`, the
+3. Generate the gRPC code (not tracked; protoc must be on the `PATH`, the
    generators are installed at the versions in `go.mod`):
    ```bash
    make tools generate
@@ -113,8 +113,8 @@ go generate ./...
 
 ### Protobuf/gRPC
 
-The Go code of `proto/*.proto` and `model/registration.schema.json` is generated, not tracked. After changing one
-of them, regenerate it:
+The Go code of `proto/*.proto` is generated, not tracked. After changing a
+`.proto`, regenerate it:
 
 ```bash
 make generate
@@ -158,6 +158,10 @@ follow the steps above):
 | `20261105120000` (table `settlement_interval_change`) | `SELECT to_regclass('base.settlement_interval_change');` | `version = 20261105110100`: the file runs again (`IF NOT EXISTS`) |
 | `20261106090000` (view `billing_masterdata`, column `eeg_area`) | the statement either ran or not | `version = 20261105120000`: the file runs again (`CREATE OR REPLACE VIEW`) |
 | `20261106100000` (columns `eeg.ec_zone_level`, `meteringpoint.tech_code`, `fuel_code`) | the file runs as one transaction: either all three columns are there or none (`SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'base' AND column_name IN ('ec_zone_level', 'tech_code', 'fuel_code');`) | `version = 20261106090000`: the file runs again (`IF NOT EXISTS`; the `UPDATE` fills only an empty `ec_zone_level`) |
+| `20261116090000` (column `tariff."joiningFeeText"`, views `activeTariff` and `billing_masterdata`) | the file runs as one transaction: the column and both views are changed or nothing is (`SELECT table_name FROM information_schema.columns WHERE table_schema = 'base' AND column_name IN ('joiningFeeText', 'tariff_joining_fee_text');` lists `tariff`, `activetariff` and `billing_masterdata`, or none) | `version = 20261106100000`: the file runs again (`IF NOT EXISTS`, `CREATE OR REPLACE VIEW`) |
+| `20261128120000` (index `processhistory_tenant_protocol_date_idx`, `CONCURRENTLY`) | `SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('base.processhistory_tenant_protocol_date_idx');` | no row or `false`: `DROP INDEX CONCURRENTLY IF EXISTS base.processhistory_tenant_protocol_date_idx;`, then `version = 20261116090000`. `true`: `version = 20261128120000` |
+| `20261128120100` (index `processhistory_tenant_conversation_idx`, `CONCURRENTLY`) | `SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('base.processhistory_tenant_conversation_idx');` | no row or `false`: `DROP INDEX CONCURRENTLY IF EXISTS base.processhistory_tenant_conversation_idx;`, then `version = 20261128120000`. `true`: `version = 20261128120100` |
+| `20261130090000` (view `billing_masterdata`, column `eeg_legal`) | the statement either ran or not | `version = 20261128120100`: the file runs again (`CREATE OR REPLACE VIEW`) |
 
 ### Rollback to an older image
 
@@ -173,8 +177,11 @@ migrate -path ./migrations \
 
 | Back to | Newest version afterwards | `<n>` |
 |---|---|---|
-| before P2P/EVA (backend#147: `20261106090000`, `20261106100000`) | `20261105120000` | `2` |
-| also before backend#145/#146 (`20261105110000`, `20261105110100`, `20261105120000`) | `20261028130000` | `5` |
+| before platform#263 (`20261130090000`) | `20261128120100` | `1` |
+| also before the process history indexes (platform#282: `20261128120000`, `20261128120100`) | `20261116090000` | `3` |
+| also before the joining fee text (platform#260: `20261116090000`) | `20261106100000` | `4` |
+| also before P2P/EVA (backend#147: `20261106090000`, `20261106100000`) | `20261105120000` | `6` |
+| also before backend#145/#146 (`20261105110000`, `20261105110100`, `20261105120000`) | `20261028130000` | `9` |
 
 `migrate … version` shows the current version first; `goto <version>` with the version of the second column does the
 same as `down <n>`. Without the CLI, apply the `.down.sql` files newest first with `psql -f` (not in one transaction:
@@ -193,6 +200,43 @@ failed one), then repeat `down`.
 
 The down migrations drop data: `ec_zone_level`, `tech_code`, `fuel_code` (after rolling forward again, with the next
 list) and, behind backend#145, the records of `base.settlement_interval_change`.
+
+### Tables and views other services read
+
+The schema `base` belongs to this service, but three other services read from it directly, with SQL of their own.
+None of them writes. Before a migration changes one of the columns below, check the reader and agree on the order
+of the rollouts:
+
+- a new column: backend first, then the reader;
+- a removed column: the reader first, then the backend;
+- a renamed or retyped column has no safe single step: add the new column, move the reader, then drop the old one;
+- the readers also depend on what a column holds: the registration maps the columns that are `NOT NULL` today as
+  required and fails on a `NULL`, and it knows `settlementInterval` only as `ANNUAL`, `BIANNUAL`, `QUARTER`,
+  `MONTHLY`. A relaxed `NOT NULL` or a new value needs the reader first.
+
+| Reader | Object | Columns | Where the reader maps it |
+|---|---|---|---|
+| eegfaktura-billing | view `base.billing_masterdata` | the columns its entity maps; further columns of the view are ignored | `domain/BillingMasterdata.java` |
+| eegfaktura-eda-xp | table `base.eeg` | `tenant`, `communityId` | `domain/dao/EegMasterTable.scala` |
+| eegfaktura-admin-backend (registration) | table `base.eeg` | `tenant`, `name`, `description`, `area`, `legal`, `gridoperator_code`, `gridoperator_name`, `contactPerson`, `allocationMode`, `online`, `settlementInterval` | `dao/EegTable.scala` |
+| eegfaktura-admin-backend (registration) | table `base.meteringpoint` | `tenant`, `metering_point_id`, `direction`, `status`, `consent_id`, `process_state`, `activesince`, `inactivesince`, `participant_id` | `dao/MetersTable.scala` |
+| eegfaktura-admin-backend (registration) | table `base.participant` | `id`, `tenant`, `firstname`, `lastname`, `businessRole`, `status` | `dao/ParticipantsTable.scala` |
+| eegfaktura-admin-backend (registration) | table `base.gridoperators` | `id`, `name` | `dao/OperatorTable.scala` |
+| eegfaktura-admin-backend (registration) | table `base.meteringpoint_gap` (platform#311) | `tenant`, `metering_point_id`, `participant_id`, `gap_from`, `gap_to` | `dao/GapsTable.scala` |
+
+Only the view for billing is a deliberate interface: billing tests it (`LegacyMasterdataViewContractTests`) against
+a copy of this repository's migrations, which has to be updated there with every migration that touches the view.
+The two other readers map the tables themselves, and no test in this repository knows what they need. The list
+was read from the three repositories on 2026-11-25; whether the two table readers move to views of their own is
+open (vfeeg-development/eegfaktura-platform#271).
+
+Two more things read `base` without being a service of this system:
+
+- **eegfaktura v3**, where it runs beside this service, reads tables of `base` and replaces the view
+  `base.billing_masterdata` with one that adds its own communities. A migration here that recreates the view
+  removes that part; v3 raises an alarm, it does not repair it.
+- **The platform's script for moving a community** between production and pilot copies whole rows of the `base`
+  tables, so both databases have to be on the same migration when it runs.
 
 ## Docker
 

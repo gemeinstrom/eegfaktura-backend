@@ -1,0 +1,25 @@
+{
+  "counts": {"changed": 1, "unchanged": 1, "noAccount": 1, "notMatchable": 1},
+  "rows": [
+    {"participantId": "d4450000-0000-4000-8000-000000000001", "participantNumber": "01", "name": "EEG Sechs",
+     "meterName": "TE000446", "community": {"tenant": "TE000446", "name": "EEG Sechs", "rcNumber": "RC100446"},
+     "oldText": "AT61 … 3201", "newText": "AT48 … 5864",
+     "oldValue": "9fb475420a1430a272fb5d51f369fd03ee55fb974e48906f6a605d5a1b048657",
+     "newValue": "238ab549ea39a43810d120f6e73bde279dfc0f0c2325d9d80f3b4aa24904b64a",
+     "fields": ["IBAN", "OWNER", "BANK_NAME"], "class": "CHANGED", "hints": ["DIRECT_DEBIT"]},
+    {"participantId": "d4450000-0000-4000-8000-000000000002", "participantNumber": "02", "name": "EEG Sieben",
+     "meterName": "TE000447", "community": {"tenant": "TE000447", "name": "EEG Sieben", "rcNumber": "RC100447"},
+     "oldText": "AT61 … 3201", "newText": "", "oldValue": "", "newValue": "",
+     "fields": [], "class": "NO_ACCOUNT", "hints": []},
+    {"participantId": "d4450000-0000-4000-8000-000000000003", "participantNumber": "03", "name": "Harald Beispiel",
+     "meterName": "Harald Beispiel", "community": null,
+     "oldText": "AT61 … 3201", "newText": "", "oldValue": "", "newValue": "",
+     "fields": [], "class": "NOT_MATCHABLE", "reason": "NO_COMMUNITY", "hints": []},
+    {"participantId": "d4450000-0000-4000-8000-000000000004", "participantNumber": "04", "name": "EEG Acht",
+     "meterName": "te000448", "community": {"tenant": "TE000448", "name": "EEG Acht", "rcNumber": "RC100448"},
+     "oldText": "AT48 … 5864", "newText": "AT48 … 5864",
+     "oldValue": "eb015354abf6771f16ed9081f108f9ec5638e3edabafda6a481097ffcb53639e",
+     "newValue": "f059dbc8057d22d8d39a531b9509a318bdd3a802ae3bff705e71902ec2938082",
+     "fields": [], "class": "UNCHANGED_TARGET", "hints": []}
+  ]
+}

@@ -41,7 +41,7 @@ func (db *sqlDatabase) GetParticipant(ctx context.Context, tenant, participantId
 	if err := assertParticipantTenant(ctx, db.db, tenant, participantId); err != nil {
 		return nil, err
 	}
-	return getParticipant(ctx, db.db, participantId)
+	return getParticipant(ctx, db.db, tenant, participantId)
 }
 
 func (db *sqlDatabase) GetParticipantByName(ctx context.Context, tenant, email string) ([]*model.EegParticipant, error) {
@@ -65,7 +65,7 @@ func (db *sqlDatabase) QueryParticipant(ctx context.Context, tenant, participant
 	if err := assertParticipantTenant(ctx, db.db, tenant, participantId); err != nil {
 		return nil, err
 	}
-	return queryParticipant(ctx, db.db, participantId)
+	return queryParticipant(ctx, db.db, tenant, participantId)
 }
 
 func (db *sqlDatabase) ImportParticipant(ctx context.Context, tenant, username string, participant *model.EegParticipant) error {
@@ -208,7 +208,7 @@ func getParticipants(ctx context.Context, db *sqlx.DB, tenant string) ([]*model.
 	return participants, nil
 }
 
-func getParticipant(ctx context.Context, db *sqlx.DB, participantId string) (*model.EegParticipant, error) {
+func getParticipant(ctx context.Context, db *sqlx.DB, tenant, participantId string) (*model.EegParticipant, error) {
 	participant := &model.EegParticipant{}
 
 	stmt, _, err := buildParticipantQueryStmt().
@@ -224,9 +224,10 @@ func getParticipant(ctx context.Context, db *sqlx.DB, participantId string) (*mo
 	}
 
 	if participant != nil {
-		err = completeParticipant(ctx, db, participant)
+		err = completeParticipant(ctx, db, tenant, participant)
 		if err != nil {
 			log.WithContext(ctx).Errorf("Cannot fetch Participant correct: %s", err.Error())
+			return participant, err
 		}
 		if participant.MeteringPoint == nil {
 			participant.MeteringPoint = make([]*model.MeteringPoint, 0)
@@ -266,7 +267,7 @@ func getParticipantByName(ctx context.Context, db *sqlx.DB, tenant, email string
 	return participants, nil
 }
 
-func queryParticipant(ctx context.Context, db *sqlx.DB, participantId string) (*model.EegParticipant, error) {
+func queryParticipant(ctx context.Context, db *sqlx.DB, tenant, participantId string) (*model.EegParticipant, error) {
 	var participant model.EegParticipant = model.EegParticipant{}
 
 	sql, _, err := buildParticipantQueryStmt().
@@ -281,7 +282,7 @@ func queryParticipant(ctx context.Context, db *sqlx.DB, participantId string) (*
 		return nil, model.ErrGetParticipant(err)
 	}
 
-	err = completeParticipant(ctx, db, &participant)
+	err = completeParticipant(ctx, db, tenant, &participant)
 	if err != nil {
 		return nil, err
 	}
@@ -315,16 +316,25 @@ func enforceContactEmail(participant *model.EegParticipant) error {
 	if !participant.Contact.Email.Valid {
 		return nil
 	}
-	normalized, err := model.ValidateEmailList(participant.Contact.Email.String)
+	email, err := validatedEmail(participant.Contact.Email.String)
 	if err != nil {
 		return err
 	}
-	if normalized == "" {
-		participant.Contact.Email = null.String{}
-	} else {
-		participant.Contact.Email = null.StringFrom(normalized)
-	}
+	participant.Contact.Email = email
 	return nil
+}
+
+// validatedEmail checks an address list against the shared address rule (model.ValidateEmailList) and returns it
+// normalized; NULL when nothing is left after trimming.
+func validatedEmail(raw string) (null.String, error) {
+	normalized, err := model.ValidateEmailList(raw)
+	if err != nil {
+		return null.String{}, err
+	}
+	if normalized == "" {
+		return null.String{}, nil
+	}
+	return null.StringFrom(normalized), nil
 }
 
 // enforceAddressTypes stamps the row discriminator server-side. base.address
@@ -454,11 +464,9 @@ func execOrInsertChild(ctx context.Context, tx *sqlx.Tx, updateSql, table string
 // bankAccountRecord, NOT NULL in production refused such a member by chance; web checks it in the form. Updates and
 // the Excel import are not checked: web switches the debit type before the IBAN is entered (partial update).
 func enforceDebitIban(participant *model.EegParticipant) error {
-	switch strings.ToUpper(strings.TrimSpace(participant.BankAccount.SepaDirectDebit.String)) {
-	case "CORE", "B2B":
-		if strings.TrimSpace(participant.BankAccount.Iban.String) == "" {
-			return model.ErrDebitWithoutIban(errors.New(model.DebitWithoutIbanText))
-		}
+	if model.IsDirectDebit(participant.BankAccount.SepaDirectDebit.String) &&
+		strings.TrimSpace(participant.BankAccount.Iban.String) == "" {
+		return model.ErrDebitWithoutIban(errors.New(model.DebitWithoutIbanText))
 	}
 	return nil
 }
@@ -475,7 +483,11 @@ func trimBankName(b *model.BankInfo) {
 // IBAN instead of NULL: databases created before the migrations keep NOT NULL on base.bankaccount.iban (decision
 // 2026-11-09, no schema change).
 func bankAccountRecord(b model.BankInfo, extra map[string]interface{}) goqu.Record {
-	rec := toRecord(b, extra)
+	return withEmptyIban(toRecord(b, extra))
+}
+
+// withEmptyIban sets the IBAN of a new bank account row without one to empty (see bankAccountRecord).
+func withEmptyIban(rec goqu.Record) goqu.Record {
 	if rec["iban"] == nil {
 		rec["iban"] = ""
 	}
@@ -516,7 +528,23 @@ func importParticipant(ctx context.Context, tx *sqlx.Tx, tenant, username string
 	}
 
 	participant.Id = uuid.NewUUID()
-	return saveParticipant(ctx, tx, tenant, username, participant, ImportMeteringPoints)
+	if err := saveParticipant(ctx, tx, tenant, username, participant, ImportMeteringPoints); err != nil {
+		return err
+	}
+	// the member tariff of the import (platform#268); the insert skips "tariffId". An existing member (above) keeps
+	// its tariff.
+	if participant.TariffId.Valid {
+		stmt, _, err := pgDialect.Update(TABLE_PARTICIPANT).
+			Set(goqu.Record{"tariffId": participant.TariffId.String}).
+			Where(goqu.Ex{"id": participant.Id.String(), "tenant": tenant}).ToSQL()
+		if err != nil {
+			return model.ErrRegisterParticipant(err)
+		}
+		if _, err = tx.ExecContext(ctx, stmt); err != nil {
+			return model.ErrRegisterParticipant(err)
+		}
+	}
+	return nil
 }
 
 func confirmParticipant(ctx context.Context, db *sqlx.DB, username, participantId string) error {
@@ -532,7 +560,6 @@ func confirmParticipant(ctx context.Context, db *sqlx.DB, username, participantI
 
 	_, err = db.ExecContext(ctx, sql)
 	if err != nil {
-		log.WithContext(ctx).WithField("SQL", "UPDATE").WithError(err).Error("SQL statement failed")
 		return model.ErrCompleteParticipant(err)
 	}
 	return nil
@@ -597,21 +624,30 @@ func saveParticipant(ctx context.Context, tx *sqlx.Tx, tenant, username string, 
 	}
 
 	participantId := ""
-	sql, _, _ := pgDialect.Insert(TABLE_PARTICIPANT).Rows(registeringParticipant).Returning("id").ToSQL()
-	err := tx.QueryRowContext(ctx, sql).Scan(&participantId)
+	sql, _, err := pgDialect.Insert(TABLE_PARTICIPANT).Rows(registeringParticipant).Returning("id").ToSQL()
+	if err != nil {
+		return model.ErrRegisterParticipant(err)
+	}
+	err = tx.QueryRowContext(ctx, sql).Scan(&participantId)
 	if err != nil {
 		return model.ErrRegisterParticipant(err)
 	}
 
 	extra := map[string]interface{}{"participant_id": participantId}
 
-	sql, _, _ = pgDialect.Insert("base.contactdetail").Rows(toRecord(participant.Contact, extra)).ToSQL()
+	sql, _, err = pgDialect.Insert("base.contactdetail").Rows(toRecord(participant.Contact, extra)).ToSQL()
+	if err != nil {
+		return model.ErrRegisterParticipant(err)
+	}
 	_, err = tx.Exec(sql)
 	if err != nil {
 		return model.ErrRegisterParticipant(err)
 	}
 
-	sql, _, _ = pgDialect.Insert("base.bankaccount").Rows(bankAccountRecord(participant.BankAccount, extra)).ToSQL()
+	sql, _, err = pgDialect.Insert("base.bankaccount").Rows(bankAccountRecord(participant.BankAccount, extra)).ToSQL()
+	if err != nil {
+		return model.ErrRegisterParticipant(err)
+	}
 	_, err = tx.Exec(sql)
 	if err != nil {
 		return model.ErrRegisterParticipant(err)
@@ -623,7 +659,6 @@ func saveParticipant(ctx context.Context, tx *sqlx.Tx, tenant, username string, 
 	).ToSQL()
 
 	if err != nil {
-		log.WithContext(ctx).WithField("STMT", "INSERT").WithError(err).Error("SQL statement failed")
 		return model.ErrRegisterParticipant(err)
 	}
 	_, err = tx.Exec(sql)
@@ -633,14 +668,43 @@ func saveParticipant(ctx context.Context, tx *sqlx.Tx, tenant, username string, 
 
 	err = registerMeteringPointsFunc(ctx, tx, tenant, username, participantId, participant.MeteringPoint)
 	if err != nil {
-		// a metering point active at another member keeps its code and text for the user (VfeegError has no Unwrap)
-		var ve *model.VfeegError
-		if errors.As(err, &ve) && ve.Code == model.ErrMeterActiveAtOtherParticipant(nil).Code {
+		// a metering point active at another member keeps its code and text for the user (wrapped, HasCode would
+		// see the outer code)
+		if model.HasCode(err, model.ErrMeterActiveAtOtherParticipant(nil).Code) {
 			return err
 		}
 		return model.ErrRegisterParticipant(err)
 	}
 	return nil
+}
+
+// partialTarget: where the structure of a "<structure>.<field>" path of a partial update lives. rowType tells the
+// rows of base.address apart; the insert model of the bank account carries the participant id.
+type partialTarget struct {
+	table         string
+	rowType       string
+	updateModel   func() interface{}
+	insertModel   func() interface{}
+	prepareInsert func(goqu.Record) goqu.Record
+}
+
+var partialTargets = map[string]partialTarget{
+	"billingAddress": {table: "base.address", rowType: "BILLING",
+		updateModel: func() interface{} { return &model.Address{} }, insertModel: func() interface{} { return &model.Address{} }},
+	"residentAddress": {table: "base.address", rowType: "RESIDENCE",
+		updateModel: func() interface{} { return &model.Address{} }, insertModel: func() interface{} { return &model.Address{} }},
+	"contact": {table: "base.contactdetail",
+		updateModel: func() interface{} { return &model.ContactInfo{} }, insertModel: func() interface{} { return &model.ContactInfo{} }},
+	"accountInfo": {table: "base.bankaccount",
+		updateModel: func() interface{} { return &model.BankInfo{} },
+		insertModel: func() interface{} {
+			return &struct {
+				model.BankInfo
+				ParticipantId string `json:"participant_id" db:"participant_id"`
+			}{}
+		},
+		// a member without bank account row: the new row needs an IBAN
+		prepareInsert: withEmptyIban},
 }
 
 func updateParticipantPartial(ctx context.Context, db *sqlx.DB, participantId, name string, value interface{}) error {
@@ -655,15 +719,15 @@ func updateParticipantPartial(ctx context.Context, db *sqlx.DB, participantId, n
 	// store NULL when empty after trimming).
 	if name == "contact.email" {
 		if s, ok := value.(string); ok {
-			normalized, err := model.ValidateEmailList(s)
+			email, err := validatedEmail(s)
 			if err != nil {
 				// the caller gets the reason (code 1110), as the full update does
 				return model.ErrInvalidParticipantEmail(err)
 			}
-			if normalized == "" {
-				value = nil
+			if email.Valid {
+				value = email.String
 			} else {
-				value = normalized
+				value = nil
 			}
 		}
 	}
@@ -680,48 +744,25 @@ func updateParticipantPartial(ctx context.Context, db *sqlx.DB, participantId, n
 
 	names := strings.Split(name, ".")
 	if len(names) == 2 {
-
-		fields[names[1]] = value
-		switch names[0] {
-		case "billingAddress":
-			var result model.Address
-			updateValues, err = buildRecordMap(&result, fields)
-			if err != nil {
-				return err
-			}
-			stmt = pgDialect.Update("base.address").
-				Where(goqu.Ex{"participant_id": goqu.V(participantId)}, goqu.Ex{"type": goqu.V("BILLING")})
-		case "residentAddress":
-			var result model.Address
-			updateValues, err = buildRecordMap(&result, fields)
-			if err != nil {
-				return err
-			}
-			stmt = pgDialect.Update("base.address").
-				Where(goqu.Ex{"participant_id": goqu.V(participantId)}, goqu.Ex{"type": goqu.V("RESIDENCE")})
-		case "contact":
-			var result model.ContactInfo
-			updateValues, err = buildRecordMap(&result, fields)
-			if err != nil {
-				return err
-			}
-			stmt = pgDialect.Update("base.contactdetail").
-				Where(goqu.Ex{"participant_id": goqu.V(participantId)})
-		case "accountInfo":
-			var result model.BankInfo
-			updateValues, err = buildRecordMap(&result, fields)
-			if err != nil {
-				return err
-			}
-
-			stmt = pgDialect.Update("base.bankaccount").
-				Where(goqu.Ex{"participant_id": goqu.V(participantId)})
-		default:
+		target, ok := partialTargets[names[0]]
+		if !ok {
 			return model.ErrUpdateParticipant(errors.New(fmt.Sprintf("Can not update structure of %s", name)))
 		}
+		fields[names[1]] = value
+		updateValues, err = buildRecordMap(target.updateModel(), fields)
+		if err != nil {
+			return err
+		}
+		where := []goqu.Expression{goqu.Ex{"participant_id": goqu.V(participantId)}}
+		if target.rowType != "" {
+			where = append(where, goqu.Ex{"type": goqu.V(target.rowType)})
+		}
+		stmt = pgDialect.Update(target.table).Where(where...)
 
 		sql, _, err = stmt.Set(updateValues).ToSQL()
-
+		if err != nil {
+			return model.ErrUpdateParticipant(err)
+		}
 	} else if len(names) == 1 {
 		var result model.EegParticipantBase
 		fields[names[0]] = value
@@ -737,6 +778,9 @@ func updateParticipantPartial(ctx context.Context, db *sqlx.DB, participantId, n
 
 		sql, _, err = pgDialect.Update("base.participant").Set(updateValues).
 			Where(goqu.Ex{"id": goqu.V(participantId)}).ToSQL()
+		if err != nil {
+			return model.ErrUpdateParticipant(err)
+		}
 	} else {
 		return model.ErrUpdateParticipant(errors.New(fmt.Sprintf("Can not update structure of %s", name)))
 	}
@@ -764,51 +808,27 @@ func insertParticipantPartial(ctx context.Context, db *sqlx.DB, participantId, n
 
 	names := strings.Split(name, ".")
 	if len(names) == 2 {
-		fields["participant_id"] = participantId
-		fields[names[1]] = value
-
-		switch names[0] {
-		case "billingAddress":
-			var result model.Address
-			fields["type"] = "BILLING"
-			insertValues, err := buildRecordMap(&result, fields)
-			if err != nil {
-				return err
-			}
-			stmt = pgDialect.Insert("base.address").Rows(insertValues)
-		case "residentAddress":
-			var result model.Address
-			fields["type"] = "RESIDENCE"
-			insertValues, err := buildRecordMap(&result, fields)
-			if err != nil {
-				return err
-			}
-			stmt = pgDialect.Insert("base.address").Rows(insertValues)
-		case "contact":
-			var result model.ContactInfo
-			insertValues, err := buildRecordMap(&result, fields)
-			if err != nil {
-				return err
-			}
-			stmt = pgDialect.Insert("base.contactdetail").Rows(insertValues)
-		case "accountInfo":
-			result := struct {
-				model.BankInfo
-				ParticipantId string `json:"participant_id" db:"participant_id"`
-			}{}
-			insertValues, err := buildRecordMap(&result, fields)
-			if err != nil {
-				return err
-			}
-			// a member without bank account row: the new row needs an IBAN, empty as in bankAccountRecord
-			if insertValues["iban"] == nil {
-				insertValues["iban"] = ""
-			}
-			stmt = pgDialect.Insert("base.bankaccount").Rows(insertValues)
-		default:
+		target, ok := partialTargets[names[0]]
+		if !ok {
 			return model.ErrInsertParticipant(errors.New(fmt.Sprintf("Can not update structure of %s", name)))
 		}
-		sql, _, _ = stmt.ToSQL()
+		fields["participant_id"] = participantId
+		fields[names[1]] = value
+		if target.rowType != "" {
+			fields["type"] = target.rowType
+		}
+		insertValues, err := buildRecordMap(target.insertModel(), fields)
+		if err != nil {
+			return err
+		}
+		if target.prepareInsert != nil {
+			insertValues = target.prepareInsert(insertValues)
+		}
+		stmt = pgDialect.Insert(target.table).Rows(insertValues)
+		sql, _, err = stmt.ToSQL()
+		if err != nil {
+			return model.ErrInsertParticipant(err)
+		}
 	} else {
 		return model.ErrInsertParticipant(errors.New(fmt.Sprintf("Can not update structure of %s", name)))
 	}
@@ -870,6 +890,14 @@ func completeParticipants(ctx context.Context, db *sqlx.DB, tenant string, parti
 		return model.ErrCompleteParticipant(err)
 	}
 
+	points := make([]*model.MeteringPoint, len(meteringPoints))
+	for i := range meteringPoints {
+		points[i] = &meteringPoints[i]
+	}
+	if err = attachMeteringPointGaps(ctx, db, points, goqu.C("tenant").Eq(tenant)); err != nil {
+		return model.ErrCompleteParticipant(err)
+	}
+
 	meteringPointsMap := make(map[string][]*model.MeteringPoint)
 	for i, meteringPoint := range meteringPoints {
 		meteringPointsMap[meteringPoint.ParticipantId] = append(meteringPointsMap[meteringPoint.ParticipantId], &meteringPoints[i])
@@ -886,7 +914,7 @@ func completeParticipants(ctx context.Context, db *sqlx.DB, tenant string, parti
 	return nil
 }
 
-func completeParticipant(ctx context.Context, db *sqlx.DB, participant *model.EegParticipant) error {
+func completeParticipant(ctx context.Context, db *sqlx.DB, tenant string, participant *model.EegParticipant) error {
 	participantId := participant.Id.String()
 	stmt, _, err := buildGetParticipantQuery().Where(
 		goqu.C("participant_id").Table("meteringpoint").Schema("base").Eq(participantId)).ToSQL()
@@ -902,6 +930,9 @@ func completeParticipant(ctx context.Context, db *sqlx.DB, participant *model.Ee
 	if participant.MeteringPoint == nil {
 		log.WithContext(ctx).Debugf("Participant (%+v) with zero Meteringpoints", participant.Id.String())
 		participant.MeteringPoint = make([]*model.MeteringPoint, 0)
+	}
+	if err = attachMeteringPointGaps(ctx, db, participant.MeteringPoint, goqu.C("tenant").Eq(tenant), goqu.C("participant_id").Eq(participantId)); err != nil {
+		return model.ErrCompleteParticipant(err)
 	}
 	return nil
 }
@@ -928,7 +959,7 @@ func findParticipantByMeteringPoint(ctx context.Context, db *sqlx.DB, tenant, me
 		log.WithContext(ctx).WithError(err).WithField("SQL", "SELECT").Info("SQL statement failed")
 		return nil, err
 	}
-	err = completeParticipant(ctx, db, &participant)
+	err = completeParticipant(ctx, db, tenant, &participant)
 	if err != nil {
 		return nil, err
 	}

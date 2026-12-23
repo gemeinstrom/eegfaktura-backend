@@ -330,7 +330,6 @@ func Test_RegisterMeteringPoint(t *testing.T) {
 			mock.ExpectQuery(`SELECT "flag" FROM "base"."meteringpoint"`).WillReturnRows(sqlmock.NewRows([]string{"flag"}))
 			expectGridOperatorLookup(mock)
 			mock.ExpectExec("INSERT (.+) \"base\".\"meteringpoint\"").WillReturnResult(sqlmock.NewResult(1, 1))
-			//mock.Mock.ExpectExec("INSERT INTO \"base\".\"participant_meter_state\" (.+)").WillReturnResult(sqlmock.NewResult(1, 1))
 			mock.ExpectExec("INSERT INTO \"base\".\"metering_partition_factor\" (.+)").WillReturnResult(sqlmock.NewResult(1, 1))
 			mock.ExpectCommit()
 
@@ -372,7 +371,7 @@ func Test_RegisterMeteringPoint_existingAtParticipant(t *testing.T) {
 }
 
 // platform#247: two requests at the same time both pass the check; the second insert hits the primary key and is
-// answered like the check (review of backend#157: VfeegError has no Unwrap, so this needs its own unwrapping).
+// answered like the check (review of backend#157: the pq.Error is wrapped in a VfeegError).
 func Test_RegisterMeteringPoint_concurrentKeyViolation(t *testing.T) {
 	mDB, mock := newMockDatabase(t)
 	mock.ExpectQuery(`SELECT "tenant" FROM "base"."participant"`).
@@ -478,7 +477,7 @@ func Test_AddMultipleMeteringPoints(t *testing.T) {
 			BusinessRole:  "EEG_PRIVATE",
 			Role:          "EEG_USER",
 			FirstName:     "Michael",
-			LastName:      "Obermüller",
+			LastName:      "Mustermann",
 			MeteringPoint: []*model.MeteringPoint{meter},
 		},
 		BillingAddress: model.Address{
@@ -540,12 +539,12 @@ func Test_AddMultipleMeteringPoints(t *testing.T) {
 
 	assert.Equal(t, len(before)+2, len(p))
 
-	p1 := findP(p, "Peter", "Obermüller")
+	p1 := findP(p, "Peter", "Mustermann")
 	assert.NotNil(t, p1)
 	assert.Equal(t, 1, len(p1.MeteringPoint))
 	assert.Equal(t, model.S_INACTIVE, p1.MeteringPoint[0].Status)
 
-	p2 := findP(p, "Paula", "Obermüller")
+	p2 := findP(p, "Paula", "Mustermann")
 	assert.NotNil(t, p2)
 	assert.Equal(t, 1, len(p2.MeteringPoint))
 	assert.Equal(t, model.NEW, p2.MeteringPoint[0].ProcessState)
@@ -674,7 +673,6 @@ func Test_MeteringPointIntegration(t *testing.T) {
 				pUnderTest := getParticipantUnderTest(t, "TestUser1")
 
 				assert.Equal(t, model.ACTIVE, pUnderTest.Status)
-				//assert.Equal(t, civil.Today(), pUnderTest.ParticipantSince.Date, pUnderTest.ParticipantSince.Date.String())
 			},
 		},
 		{
@@ -872,7 +870,7 @@ func Test_ActivateRevokedMeteringPoint(t *testing.T) {
 			BusinessRole:  "EEG_PRIVATE",
 			Role:          "EEG_USER",
 			FirstName:     "Michael",
-			LastName:      "Obermüller",
+			LastName:      "Mustermann",
 			MeteringPoint: []*model.MeteringPoint{meter},
 		},
 		BillingAddress: model.Address{
@@ -909,7 +907,7 @@ func Test_ActivateRevokedMeteringPoint(t *testing.T) {
 	err = db.RegisterParticipant(context.Background(), "TE000004", "test", newParticipant)
 	require.NoError(t, err)
 
-	pUnderTest := findParticipantUnderTest(t, "TE000004", "Michael", "Obermüller")
+	pUnderTest := findParticipantUnderTest(t, "TE000004", "Michael", "Mustermann")
 
 	assert.Equal(t, model.PENDING, pUnderTest.Status)
 	assert.Equal(t, 1, len(pUnderTest.MeteringPoint))
@@ -923,7 +921,7 @@ func Test_ActivateRevokedMeteringPoint(t *testing.T) {
 	err = db.MeteringPointRevoke(context.Background(), "TE000004", meter.MeteringPoint, consentEnd)
 	assert.NoError(t, err)
 
-	p := findParticipantUnderTest(t, "TE000004", "Michael", "Obermüller")
+	p := findParticipantUnderTest(t, "TE000004", "Michael", "Mustermann")
 
 	require.Equal(t, 1, len(p.MeteringPoint))
 	assert.Equal(t, model.S_INACTIVE, p.MeteringPoint[0].Status)
@@ -934,7 +932,7 @@ func Test_ActivateRevokedMeteringPoint(t *testing.T) {
 	err = db.MeteringPointsSetStatus(context.Background(), "TE000004", model.ACTIVE, nil, []string{meter.MeteringPoint}, &now, nil)
 	require.NoError(t, err)
 
-	p = findParticipantUnderTest(t, "TE000004", "Michael", "Obermüller")
+	p = findParticipantUnderTest(t, "TE000004", "Michael", "Mustermann")
 
 	require.Equal(t, 1, len(p.MeteringPoint))
 	assert.Equal(t, model.S_ACTIVE, p.MeteringPoint[0].Status)
@@ -1006,8 +1004,6 @@ func Test_RegistrationProcess(t *testing.T) {
 	require.NoError(t, err)
 	assert.Less(t, 0, len(pp))
 
-	//expectedRegistrationDate := time.Now()
-
 	pUnderTest = findParticipantUnderTest(pp)
 	require.NotNil(t, pUnderTest)
 	require.Equal(t, model.ACTIVE, pUnderTest.Status)
@@ -1058,12 +1054,16 @@ func Test_UpdateMeteringPoint(t *testing.T) {
 
 	expectedRegistrationDate := civil.DateFor(2023, 8, 16)
 	expectedactiveDate := civil.DateFor(2023, 1, 1)
-	err = db.UpdateMeteringPoint(context.Background(), "TE000002", "test", "ea9942db-03da-11ee-b82b-5a985b4b033a", m.MeteringPoint, &m)
+	err = db.UpdateMeteringPoint(context.Background(), "TE000002", "test", "ea9942db-03da-11ee-b82b-5a985b4b033a", m.MeteringPoint, true, &m)
 	require.NoError(t, err)
 
-	mUnderTest, err := db.FindMeteringById(context.Background(), "TE000002", "AT0030000000000000000000030041724")
+	// the save of an online community does not activate the metering point (platform#291): looked up in any state
+	ms, err := db.FindAllMeteringByTenant(context.Background(), "TE000002", "ea9942db-03da-11ee-b82b-5a985b4b033a", []string{"AT0030000000000000000000030041724"})
 	require.NoError(t, err)
+	require.Len(t, ms, 1)
+	mUnderTest := ms[0]
 
+	require.Equal(t, model.S_INIT, mUnderTest.Status, "status not taken from the request")
 	require.Equal(t, expectedRegistrationDate, mUnderTest.RegisteredSince)
 	require.Equal(t, expectedactiveDate, mUnderTest.State.ActiveSince.Date)
 }
@@ -1093,7 +1093,7 @@ func Test_UpdateMeteringPoint_returnsStoredCodes(t *testing.T) {
 	m := model.MeteringPoint{MeteringPoint: meter, Direction: model.GENERATOR, Status: model.S_ACTIVE,
 		TechCode: null.StringFrom("HACK"), FuelCode: null.StringFrom("HACK"),
 		State: &model.MeterState{ActiveSince: civil.NullDate{Date: civil.DateFor(2023, 1, 1), Valid: true}}}
-	require.NoError(t, db.UpdateMeteringPoint(context.Background(), tenant, "test", participant, meter, &m))
+	require.NoError(t, db.UpdateMeteringPoint(context.Background(), tenant, "test", participant, meter, true, &m))
 	assert.Equal(t, null.StringFrom("PV"), m.TechCode)
 	assert.Equal(t, null.StringFrom("E000"), m.FuelCode)
 	tech, fuel := codes()
@@ -1102,7 +1102,7 @@ func Test_UpdateMeteringPoint_returnsStoredCodes(t *testing.T) {
 
 	// no row of this participant: nothing stored, no codes handed back
 	m.TechCode = null.StringFrom("HACK")
-	require.NoError(t, db.UpdateMeteringPoint(context.Background(), tenant, "test", "00000000-0000-4000-8000-000000000000", meter, &m))
+	require.NoError(t, db.UpdateMeteringPoint(context.Background(), tenant, "test", "00000000-0000-4000-8000-000000000000", meter, true, &m))
 	assert.False(t, m.TechCode.Valid)
 }
 
@@ -1268,14 +1268,6 @@ func TestFindMeteringPointsForTenant(t *testing.T) {
 func TestFindMeteringPointsActivePeriod(t *testing.T) {
 	db, err := GetDB(context.Background())
 	require.NoError(t, err)
-
-	//from := int64(1713411836000) // Thu Apr 18 2024 05:43:56 GMT+0200 (Central European Summer Time)
-	//to := int64(1718682236000)   // Tue Jun 18 2024 05:43:56 GMT+0200 (Central European Summer Time)
-	//meters, err := FindMeteringPointsActivePeriod(db, "TE001006", from, to)
-	//require.NoError(t, err)
-	//require.Equal(t, 4, len(meters))
-	//
-	//fmt.Printf("MeteringPoints: %+v\n", meters)
 
 	type args struct {
 		from int64

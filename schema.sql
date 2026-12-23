@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS base.EEG
     periods              JSON             DEFAULT ('[]'),
     "rcNumber"           TEXT    NOT NULL,
     area                 TEXT    NOT NULL, /* Ortsgebiet (LOCAL | REGIONAL) | BEG | GEA | P2P | EVA */
-    legal                TEXT    NOT NULL DEFAULT 'verein', /* Unternehmensform ("verein" | "genossenschaft" | "gesellschaft") */
+    legal                TEXT    NOT NULL DEFAULT 'verein', /* Unternehmensform ("verein" | "genossenschaft" | "gesellschaft" | "keine") */
     gridoperator_code    TEXT    NOT NULL,
     gridoperator_name    TEXT    NOT NULL,
     "communityId"        TEXT    NOT NULL,
@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS "base"."tariff"
     "joiningFee"             numeric(10, 2)  DEFAULT 0                         NOT NULL,
     "joiningFeeUseVat"       boolean         DEFAULT false                     NOT NULL,
     "joiningFeeVatInPercent" numeric         DEFAULT 0                         NOT NULL,
+    "joiningFeeText"         text            DEFAULT 'Beitrittsgebühr'         NOT NULL,
     CONSTRAINT tariffpk PRIMARY KEY (id, version)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tariff ON base.tariff (id, tenant, name, type, version);
@@ -192,6 +193,19 @@ CREATE TABLE IF NOT EXISTS base.meteringpoint
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_meteringpoint_active ON base.meteringpoint (metering_point_id, tenant, flag) where flag = 1;
 
+CREATE TABLE IF NOT EXISTS base.meteringpoint_gap
+(
+    tenant            TEXT      NOT NULL,
+    metering_point_id TEXT      NOT NULL,
+    participant_id    UUID      NOT NULL,
+    gap_from          DATE      NOT NULL,
+    gap_to            DATE      NOT NULL,
+    created_at        TIMESTAMP NOT NULL DEFAULT now(),
+    CONSTRAINT meteringpoint_gap_pk PRIMARY KEY (tenant, metering_point_id, participant_id, gap_from),
+    CONSTRAINT meteringpoint_gap_range CHECK (gap_from <= gap_to),
+    CONSTRAINT meteringpoint_gap_participant_fk FOREIGN KEY (participant_id) REFERENCES base.participant (id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS base.metering_partition_factor
 (
     metering_point_id TEXT    NOT NULL,
@@ -233,6 +247,8 @@ CREATE TABLE IF NOT EXISTS base.processhistory
     direction        TEXT      NOT NULL             DEFAULT 'OUT', /* MESSAGE DIRECTION 'OUT' | 'IN' */
     protocol         VARCHAR
 );
+CREATE INDEX IF NOT EXISTS processhistory_tenant_protocol_date_idx ON base.processhistory (tenant, protocol, date);
+CREATE INDEX IF NOT EXISTS processhistory_tenant_conversation_idx ON base.processhistory (tenant, "conversationId");
 
 CREATE TABLE IF NOT EXISTS base.gridoperators
 (
@@ -339,7 +355,8 @@ SELECT id,
        "timeTariff2CentPerKWh",
        "joiningFee",
        "joiningFeeUseVat",
-       "joiningFeeVatInPercent"
+       "joiningFeeVatInPercent",
+       "joiningFeeText"
 FROM base.tariff,
      (SELECT id as tid, MAX(version) as tversion FROM base.tariff GROUP BY id) as x
 WHERE id = x.tid
@@ -429,7 +446,9 @@ SELECT p.id                                                    AS participant_id
        COALESCE(tp."joiningFee", 0::numeric)                   AS tariff_joining_fee,
        COALESCE(tp."joiningFeeUseVat", false)                  AS tariff_joining_fee_use_vat,
        COALESCE(tp."joiningFeeVatInPercent", 0::numeric)       AS tariff_joining_fee_vat_in_percent,
-       c.area                                                  AS eeg_area
+       c.area                                                  AS eeg_area,
+       COALESCE(tp."joiningFeeText", 'Beitrittsgebühr'::text)  AS tariff_joining_fee_text,
+       c.legal                                                 AS eeg_legal
 FROM base.participant p
          LEFT JOIN base.eeg c ON c.tenant::text = p.tenant::text
          LEFT JOIN base.meteringpoint pm ON pm.participant_id = p.id

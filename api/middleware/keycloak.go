@@ -66,7 +66,6 @@ func InitKeycloak() {
 	*/
 	clientIDApp := kcConfig["app"].ClientId
 	realmApp := kcConfig["app"].Realm
-	//issuerUrl = kcConfig["app"].IssuerUrl
 
 	hostApp := strings.TrimRight(kcConfig["app"].Host, "/")
 

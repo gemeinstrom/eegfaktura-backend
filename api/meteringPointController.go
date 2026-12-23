@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"at.ourproject/vfeeg-backend/api/middleware"
 	"at.ourproject/vfeeg-backend/database"
@@ -26,6 +28,7 @@ func InitMeteringRouter(r *mux.Router, db database.Database) *mux.Router {
 	h := NewMeteringHandler(db)
 	s := r.PathPrefix("/meteringpoint").Subrouter()
 
+	s.HandleFunc("/registration-window", middleware.Protect(h.registrationWindow())).Methods("GET")
 	s.HandleFunc("/{pid}/update/{mid}", middleware.Protect(h.updateMeteringPoint())).Methods("PUT")
 	s.HandleFunc("/v2/{pid}/update/{mid}", middleware.Protect(h.updateMeteringPointPartial())).Methods("PUT")
 	s.HandleFunc("/v2/{pid}/updateid/{mid}", middleware.Protect(h.updateMeteringPointId())).Methods("PUT")
@@ -58,34 +61,53 @@ func (h *MeteringHandler) createMeteringPoint() middleware.JWTHandlerFunc {
 		var m model.MeteringPoint
 		err := json.NewDecoder(r.Body).Decode(&m)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to register metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrParseJson(err))
 			return
 		}
-		// The mode only matters where a registration is sent below: a NEW meter (empty becomes NEW on insert) of an
-		// active member of an online EEG. There it is rejected before the meter is saved; elsewhere it is ignored.
-		if modeErr := checkActivationMode(m.ActivationMode); modeErr != nil && (m.ProcessState == "" || m.ProcessState == model.NEW) {
-			eeg, err := h.db.GetEegById(r.Context(), tenant)
-			if err != nil {
-				respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrGetEeg(err))
+		eeg, err := h.db.GetEegById(r.Context(), tenant)
+		if err != nil {
+			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrGetEeg(err))
+			return
+		}
+		day := today()
+		// Online EEG (platform#272): the requested date („Aktiv ab“) is kept, today without one as before. A date
+		// after the window is rejected before the meter is saved.
+		if m.Status != model.S_ACTIVE {
+			if !eeg.Online {
+				m.RegisteredSince = civil.Today()
+			} else if m.RegisteredSince.IsZero() {
+				m.RegisteredSince = day
+			} else if err = checkRequestedDate(m.MeteringPoint, m.RegisteredSince, day); err != nil {
+				respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
 				return
 			}
+		}
+
+		// A registration is sent below for a NEW meter (empty becomes NEW on insert) of an active member of an
+		// online EEG. Its mode and start date are checked before the meter is saved; elsewhere the mode is ignored.
+		var from int64
+		send := false
+		if eeg.Online && (m.ProcessState == "" || m.ProcessState == model.NEW) {
 			participant, err := h.db.QueryParticipant(r.Context(), tenant, participantId)
 			if err != nil {
 				log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to register metering point. Cannot find appropriate participant.")
 				respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
 				return
 			}
-			if eeg.Online && participant.Status == model.ACTIVE {
-				respondWith(r.Context(), w, http.StatusBadRequest, tenant, modeErr)
-				return
+			if participant.Status == model.ACTIVE {
+				if err = checkActivationMode(m.ActivationMode); err != nil {
+					respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
+					return
+				}
+				if from, err = registrationStart(&m, participant, day); err != nil {
+					respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
+					return
+				}
+				send = true
 			}
 		}
 
 		m.ModifiedAt = civil.Now()
-		if m.Status != model.S_ACTIVE {
-			m.RegisteredSince = civil.Today()
-		}
 		m.ModifiedBy = null.StringFrom(claims.Username)
 
 		err = h.db.RegisterMeteringPoint(r.Context(), tenant, claims.Username, participantId, &m)
@@ -97,42 +119,19 @@ func (h *MeteringHandler) createMeteringPoint() middleware.JWTHandlerFunc {
 				ve.Code == model.ErrMeterActiveAtOtherParticipant(nil).Code) {
 				log.WithContext(r.Context()).WithField("tenant", tenant).WithField("code", ve.Code).
 					Warn("metering point already at this or another member")
-				text := model.UserText(ve)
-				respondWithHttpError(w, http.StatusConflict, &HttpError{Error: text, Code: ve.Code, Message: text})
+				respondWithUserText(w, http.StatusConflict, ve)
 				return
 			}
 			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to register metering point.")
-			respondWithHttpError(w, http.StatusBadRequest, BadProcessError(1111, err.Error()))
+			respondWithHttpError(w, http.StatusBadRequest, BadProcessError(codeRegisterMeteringPoint, err.Error()))
 			return
 		}
 
-		if m.ProcessState == model.NEW {
+		if send {
 			log.WithContext(r.Context()).WithField("tenant", tenant).Infof("register Meter:  %s ", m.MeteringPoint)
-			eeg, err := h.db.GetEegById(r.Context(), tenant)
-			if err != nil {
-				respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrGetEeg(err))
-				return
-			}
-
-			participant, err := h.db.QueryParticipant(r.Context(), tenant, participantId)
-			if err != nil {
-				log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to register metering point. Cannot find appropriate participant.")
+			if err = edaRegisterMeteringpoint(eeg, &m, &from); err != nil {
 				respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
 				return
-			}
-
-			if participant.Status == model.ACTIVE {
-				var from int64
-				if m.RegisteredSince.After(participant.ParticipantSince.Date) {
-					from = util.CalcProcessDate(m.RegisteredSince)
-				} else {
-					from = util.CalcProcessNullDate(participant.ParticipantSince)
-				}
-
-				if err = edaRegisterMeteringpoint(eeg, &m, &from); err != nil {
-					respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
-					return
-				}
 			}
 		}
 		respondWithJSON(w, http.StatusCreated, m)
@@ -148,18 +147,41 @@ func (h *MeteringHandler) updateMeteringPoint() middleware.JWTHandlerFunc {
 		m := model.MeteringPoint{}
 		err := json.NewDecoder(r.Body).Decode(&m)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to update metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrParseJson(err))
+			return
+		}
+		var activeSince *civil.NullDate
+		if m.State != nil {
+			activeSince = &m.State.ActiveSince
+		}
+		stored, online, err := h.checkMeterSave(r.Context(), tenant, participantId, meterId, &m.RegisteredSince, activeSince)
+		if err != nil {
+			respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
 			return
 		}
 
 		m.ModifiedAt = civil.Now()
 		m.ModifiedBy = null.StringFrom(claims.Username)
-		err = h.db.UpdateMeteringPoint(r.Context(), tenant, claims.Username, participantId, meterId, &m)
+		err = h.db.UpdateMeteringPoint(r.Context(), tenant, claims.Username, participantId, meterId, online, &m)
 		if err != nil {
 			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to update metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
 			return
+		}
+		// a dropped activeSince was not written: answer the stored one (e.g. of an earlier participation)
+		if stored != nil && stored.Status != model.S_ACTIVE && m.State != nil && stored.State != nil {
+			m.State.ActiveSince = stored.State.ActiveSince
+		}
+		// the gaps are not part of the update: answer the stored ones, not what the client sent
+		if m.State != nil {
+			m.State.Gaps = nil
+			if stored != nil && stored.State != nil { // read before the update, which does not write gaps
+				m.State.Gaps = stored.State.Gaps
+			} else if now, err := h.db.FindAllMeteringByTenant(r.Context(), tenant, participantId, []string{meterId}); err != nil {
+				log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Warn("supply gaps not read after the update.")
+			} else if len(now) == 1 && now[0].State != nil {
+				m.State.Gaps = now[0].State.Gaps
+			}
 		}
 		respondWithJSON(w, http.StatusAccepted, m)
 	}
@@ -174,7 +196,6 @@ func (h *MeteringHandler) updateMeteringPointPartial() middleware.JWTHandlerFunc
 		var v map[string]interface{}
 		err := json.NewDecoder(r.Body).Decode(&v)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to update partial participant.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrParseJson(err))
 			return
 		}
@@ -196,16 +217,23 @@ func (h *MeteringHandler) updateMeteringPointPartial() middleware.JWTHandlerFunc
 			return
 		}
 		value := v["value"]
+		if column == "registeredSince" {
+			// no date (e.g. null) compares as the zero date, i.e. as a change; the database rejects what is no date
+			s, _ := value.(string)
+			registeredSince, _ := civil.ParseDate(s)
+			if _, _, err := h.checkMeterSave(r.Context(), tenant, pId, mId, &registeredSince, nil); err != nil {
+				respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
+				return
+			}
+		}
 
 		if err := h.db.UpdateMeteringPointPartial(r.Context(), tenant, claims.Username, pId, mId, map[string]interface{}{column: value}); err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to update metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrUpdateMeter(err))
 			return
 		}
 
 		updatedMeter, err := h.db.FindAssignedMeteringById(r.Context(), tenant, mId)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to update metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrUpdateMeter(err))
 			return
 		}
@@ -222,7 +250,6 @@ func (h *MeteringHandler) updateMeteringPointId() middleware.JWTHandlerFunc {
 		var v map[string]interface{}
 		err := json.NewDecoder(r.Body).Decode(&v)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to update partial participant.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrParseJson(err))
 			return
 		}
@@ -234,14 +261,12 @@ func (h *MeteringHandler) updateMeteringPointId() middleware.JWTHandlerFunc {
 		}
 
 		if err := h.db.UpdateMeteringPointPartial(r.Context(), tenant, claims.Username, pId, mId, map[string]interface{}{"metering_point_id": value}); err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to update metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrUpdateMeter(err))
 			return
 		}
 
 		updatedMeter, err := h.db.FindAssignedMeteringById(r.Context(), tenant, value)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to update metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrUpdateMeter(err))
 			return
 		}
@@ -260,7 +285,6 @@ func (h *MeteringHandler) updateMeteringPointPartFact() middleware.JWTHandlerFun
 		}{}
 		err := json.NewDecoder(r.Body).Decode(&pf)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to update metering point partition factor.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrParseJson(err))
 			return
 		}
@@ -307,7 +331,6 @@ func (h *MeteringHandler) moveMeteringPoint() middleware.JWTHandlerFunc {
 		m := model.MeteringPoint{}
 		err := json.NewDecoder(r.Body).Decode(&m)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to move metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrParseJson(err))
 			return
 		}
@@ -350,7 +373,6 @@ func (h *MeteringHandler) registerMeteringPoint() middleware.JWTHandlerFunc {
 
 		eeg, err := h.db.GetEegById(r.Context(), tenant)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to register metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrGetEeg(err))
 			return
 		}
@@ -369,24 +391,46 @@ func (h *MeteringHandler) registerMeteringPoint() middleware.JWTHandlerFunc {
 		}
 
 		// Check Meter available in Participant
-		var meter *model.MeteringPoint
-		for _, p := range participant.MeteringPoint {
-			if p.MeteringPoint == request.MeteringPoint {
-				meter = p
-				break
-			}
-		}
+		meter := meterOf(participant, request.MeteringPoint)
 		if meter == nil {
 			respondWith(r.Context(), w, http.StatusNotFound, tenant,
 				model.ErrFindMeter(fmt.Errorf("metering point %s not found at participant %s", request.MeteringPoint, participantId)))
 			return
 		}
 
+		// online EEG: `from` (ms, > 0) is the requested date („Aktiv ab“, platform#272); it is checked like a save
+		// (no other day while a registration runs) and stored in registeredSince before the registration is sent.
+		// Without it the stored date applies.
 		var from int64
-		if meter.RegisteredSince.After(participant.ParticipantSince.Date) {
-			from = util.CalcProcessDate(meter.RegisteredSince)
-		} else {
-			from = util.CalcProcessNullDate(participant.ParticipantSince)
+		if eeg.Online {
+			if _, err = mqttclient.ReceiverFor(eeg, meter); err != nil {
+				respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
+				return
+			}
+			day := today()
+			if request.From > 0 {
+				requested := util.DayInVienna(time.UnixMilli(request.From))
+				if err = meterSaveRules(eeg, meter, &requested, nil, day); err != nil {
+					respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
+					return
+				}
+				if err = checkRequestedDate(meter.MeteringPoint, requested, day); err != nil {
+					respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
+					return
+				}
+				meter.RegisteredSince = requested
+			}
+			if from, err = registrationStart(meter, participant, day); err != nil {
+				respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
+				return
+			}
+			if request.From > 0 {
+				if err = h.db.UpdateMeteringPointPartial(r.Context(), tenant, claims.Username, participantId, meter.MeteringPoint,
+					map[string]interface{}{"registeredSince": meter.RegisteredSince}); err != nil {
+					respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrUpdateMeter(err))
+					return
+				}
+			}
 		}
 
 		if err = edaRegisterMeteringpoint(eeg, meter, &from); err != nil {
@@ -417,14 +461,12 @@ func (h *MeteringHandler) requestMeteringPointValues() middleware.JWTHandlerFunc
 		}{}
 		err := json.NewDecoder(r.Body).Decode(&request)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to request metering point values.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrParseJson(err))
 			return
 		}
 
 		eeg, err := h.db.GetEegById(r.Context(), tenant)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to request metering point values.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrGetEeg(err))
 			return
 		}
@@ -432,14 +474,13 @@ func (h *MeteringHandler) requestMeteringPointValues() middleware.JWTHandlerFunc
 		fromDate := util.TruncateToStartOfDay(time.UnixMilli(request.From)).UnixMilli()
 		toDate := util.TruncateToEndOfDay(time.UnixMilli(request.To)).UnixMilli()
 
-		type period struct{ from, to int64 }
-		periods := map[string]period{}
+		periods := map[string]energyPeriod{}
 		var meters []string
 		perMeter := false
 		for _, m := range request.MeteringPoints {
 			meters = append(meters, m.Meter)
 			perMeter = perMeter || m.From != nil || m.To != nil
-			p := period{from: fromDate, to: toDate}
+			p := energyPeriod{from: fromDate, to: toDate}
 			if m.From != nil {
 				p.from = util.TruncateToStartOfDay(time.UnixMilli(*m.From)).UnixMilli()
 			}
@@ -447,7 +488,7 @@ func (h *MeteringHandler) requestMeteringPointValues() middleware.JWTHandlerFunc
 				p.to = util.TruncateToEndOfDay(time.UnixMilli(*m.To)).UnixMilli()
 			}
 			if q, ok := periods[m.Meter]; ok {
-				p = period{from: min(p.from, q.from), to: max(p.to, q.to)}
+				p = energyPeriod{from: min(p.from, q.from), to: max(p.to, q.to)}
 			}
 			periods[m.Meter] = p
 		}
@@ -483,49 +524,7 @@ func (h *MeteringHandler) requestMeteringPointValues() middleware.JWTHandlerFunc
 				}
 			}
 			// the static checks first: the lock is taken and the rows are read only when a metering point is left
-			type energyRequest struct {
-				meter    *model.MeteringPoint
-				from, to int64
-				skip     string // the reason of a static check, empty for a candidate
-			}
-			var checked []energyRequest
-			candidates := 0
-			for _, m := range meters {
-				switch {
-				// the old member's entry after an owner change (moved) is requested for its own period too (user
-				// decision 2026-10-24: the billing needs all current data); an archived entry is not, also one still
-				// in INIT, so its reason never decides over the current entry's
-				case m.State.Flag != model.F_ASSIGNED && m.State.Flag != model.F_MOVED:
-					checked = append(checked, energyRequest{meter: m, skip: energyrequest.ReasonNotAssigned})
-					continue
-				case m.Status == model.S_INIT:
-					checked = append(checked, energyRequest{meter: m, skip: energyrequest.ReasonNotRegistered})
-					continue
-				case !m.State.ActiveSince.Valid || !m.State.InactiveSince.Valid:
-					checked = append(checked, energyRequest{meter: m, skip: energyrequest.ReasonNoActivePeriod})
-					continue
-				}
-
-				// whole days in local time, like the request period: inactivesince is the last active day, so it is
-				// requested up to its end (before: UTC midnight, which left out the last day)
-				since, until := m.State.ActiveSince.Date, m.State.InactiveSince.Date
-				_activeSince := time.Date(since.Year(), since.Month(), since.Day(), 0, 0, 0, 0, time.Local).UnixMilli()
-				_inactiveSince := util.TruncateToEndOfDay(time.Date(until.Year(), until.Month(), until.Day(), 0, 0, 0, 0, time.Local)).UnixMilli()
-
-				p, ok := periods[m.MeteringPoint]
-				if !ok {
-					p = period{from: fromDate, to: toDate}
-				}
-				if _activeSince > p.to || _inactiveSince < p.from {
-					checked = append(checked, energyRequest{meter: m, skip: energyrequest.ReasonNotActiveInPeriod})
-					continue
-				}
-
-				from := util.MaxTimeStamp(_activeSince, p.from)
-				to := util.MinTimeStamp(_inactiveSince, p.to)
-				checked = append(checked, energyRequest{meter: m, from: from, to: to})
-				candidates++
-			}
+			checked, candidates := checkEnergyMeters(meters, periods, fromDate, toDate)
 			// lock: a metering point requested in the last hour for an overlapping period and not rejected is
 			// skipped. Lock check and saving the run are serialised per tenant.
 			unlock := func() {}
@@ -541,53 +540,7 @@ func (h *MeteringHandler) requestMeteringPointValues() middleware.JWTHandlerFunc
 				}
 				locks = energyrequest.NewLocks(lockRows, tenant, lockTenants, time.Now())
 			}
-			// Skip ranks the reasons of several participations (independent of their order). The lock is checked per
-			// participation: of an owner change, a part requested within the hour is not sent again
-			var free []energyRequest
-			for _, c := range checked {
-				m := c.meter
-				if c.skip != "" {
-					run.Skip(m.MeteringPoint, c.skip)
-					continue
-				}
-				if until := locks.Until(m.MeteringPoint, c.from, c.to); until > 0 {
-					run.SkipUntil(m.MeteringPoint, energyrequest.ReasonAlreadyRequested, until)
-					continue
-				}
-				free = append(free, c)
-			}
-			// one request per metering point and merged period: parts of several participations that overlap or touch
-			// go out once (day-granular: to is the end or an inactive date of a day). The run records the span (Add merges)
-			byMeter := map[string][]energyRequest{}
-			var order []string
-			for _, c := range free {
-				if _, ok := byMeter[c.meter.MeteringPoint]; !ok {
-					order = append(order, c.meter.MeteringPoint)
-				}
-				byMeter[c.meter.MeteringPoint] = append(byMeter[c.meter.MeteringPoint], c)
-			}
-			var send []energyRequest
-			for _, mp := range order {
-				parts := byMeter[mp]
-				sort.Slice(parts, func(i, j int) bool { return parts[i].from < parts[j].from })
-				var merged []energyRequest
-				for _, c := range parts {
-					n := len(merged)
-					if n > 0 && energyrequest.Touch(merged[n-1].to, c.from) {
-						merged[n-1].to = max(merged[n-1].to, c.to)
-						// sent with the current entry, else the later one (BEG: its grid operator is the receiver)
-						if merged[n-1].meter.State.Flag != model.F_ASSIGNED {
-							merged[n-1].meter = c.meter
-						}
-						continue
-					}
-					merged = append(merged, c)
-				}
-				for _, c := range merged {
-					run.Add(mp, c.from, c.to)
-					send = append(send, c)
-				}
-			}
+			send := planEnergyRequests(checked, locks, run)
 			if perMeter || request.From == 0 {
 				run.FitPeriod() // the summary shows the period actually requested
 			}
@@ -648,18 +601,26 @@ func (h *MeteringHandler) requestRevokeMeteringPoint() middleware.JWTHandlerFunc
 				ConsentId string              `json:"consentId"`
 			} `json:"meteringPoints"`
 			From   int64  `json:"from"`
-			Reason string `json:"to"`
+			Reason string `json:"reason"`
 		}{}
 		err := json.NewDecoder(r.Body).Decode(&request)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to revoke metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrParseJson(err))
+			return
+		}
+		reason, rerr := revokeReason(request.Reason)
+		if rerr != nil {
+			rejectRevoke(r.Context(), w, tenant, rerr)
+			return
+		}
+		// without "from" the consent end was 01.01.1970 (time.UnixMilli(0)) and went out like that
+		if request.From <= 0 {
+			rejectRevoke(r.Context(), w, tenant, model.ErrRevokeConsentEnd(errors.New("Das Ende der Datenfreigabe fehlt.")))
 			return
 		}
 
 		eeg, err := h.db.GetEegById(r.Context(), tenant)
 		if err != nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Error("failed to revoke metering point.")
 			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrGetEeg(err))
 			return
 		}
@@ -671,10 +632,6 @@ func (h *MeteringHandler) requestRevokeMeteringPoint() middleware.JWTHandlerFunc
 		}
 
 		fromDate := util.TruncateToStartOfDay(time.UnixMilli(request.From)).UnixMilli()
-		var reason *string
-		if len(strings.TrimSpace(request.Reason)) > 0 {
-			reason = &request.Reason
-		}
 
 		var meters []string
 		for _, m := range request.MeteringPoints {
@@ -682,20 +639,55 @@ func (h *MeteringHandler) requestRevokeMeteringPoint() middleware.JWTHandlerFunc
 		}
 
 		if meters == nil {
-			log.WithContext(r.Context()).WithField("tenant", tenant).Error("failed to revoke metering point. Err: No Meter selected")
-			respondWith(r.Context(), w, http.StatusInternalServerError, tenant, model.Wrap(errors.New("no Meter selected"), 3100))
+			rejectRevoke(r.Context(), w, tenant, model.ErrRevokeRequest(errors.New("Es ist kein Zählpunkt ausgewählt.")))
 			return
 		}
 
 		log.WithContext(r.Context()).WithField("tenant", tenant).Infof("revoke Metering %v (%s)", meters, time.UnixMilli(fromDate).String())
+		// every metering point must belong to the member of the path; an unknown one gets the same answer as one of
+		// another member (before, any metering point of the community was revoked under any member)
+		owned, err := h.db.FindAllMeteringByTenant(r.Context(), tenant, participantId, meters)
+		if err != nil {
+			respondWith(r.Context(), w, http.StatusInternalServerError, tenant, err)
+			return
+		}
+		for _, m := range meters {
+			if !slices.ContainsFunc(owned, func(o *model.MeteringPoint) bool { return o.MeteringPoint == m }) {
+				rejectRevoke(r.Context(), w, tenant, model.ErrRevokeRequest(errors.New("Mindestens ein Zählpunkt gehört nicht zu diesem Mitglied.")))
+				return
+			}
+		}
+
 		if eeg.Online {
 			errorList := []string{}
-			meters, err := h.db.FindActiveMeteringByIds(r.Context(), tenant, meters)
+			active, err := h.db.FindActiveMeteringByIds(r.Context(), tenant, meters)
 			if err != nil {
 				respondWith(r.Context(), w, http.StatusInternalServerError, tenant, err)
 				return
 			}
-			for _, m := range meters {
+			// only the member's own active entries are sent: after an owner change the active entry is the other
+			// member's consent. If any requested metering point has none, nothing is sent and the request is refused,
+			// so the user is not told that a revoke went out when it did not.
+			var own []*model.MeteringPoint
+			for _, m := range active {
+				if strings.EqualFold(m.ParticipantId, participantId) {
+					own = append(own, m)
+				}
+			}
+			for _, id := range meters {
+				if !slices.ContainsFunc(own, func(o *model.MeteringPoint) bool { return o.MeteringPoint == id }) {
+					rejectRevoke(r.Context(), w, tenant, model.ErrRevokeNotActive(errors.New("Mindestens ein Zählpunkt hat keine aktive Datenfreigabe dieses Mitglieds.")))
+					return
+				}
+			}
+			// every receiver is known before the first send, so a missing grid operator cannot leave a partial revoke
+			for _, m := range own {
+				if _, err := mqttclient.ReceiverFor(eeg, m); err != nil {
+					rejectRevoke(r.Context(), w, tenant, model.ErrRevokeRequest(fmt.Errorf("Für den Zählpunkt %s ist kein Netzbetreiber hinterlegt.", m.MeteringPoint)))
+					return
+				}
+			}
+			for _, m := range own {
 				if err = mqttclient.RevokeMeteringPoint(eeg, m, fromDate, reason); err != nil {
 					log.WithContext(r.Context()).WithField("tenant", tenant).Errorf("request revoke Metering %s (%d)", m.MeteringPoint, fromDate)
 					errorList = append(errorList, fmt.Sprintf("%s: %s", m.MeteringPoint, err.Error()))
@@ -709,6 +701,44 @@ func (h *MeteringHandler) requestRevokeMeteringPoint() middleware.JWTHandlerFunc
 		}
 		respondWithJSON(w, http.StatusCreated, participant)
 	}
+}
+
+// maxRevokeReason is the length of ProcessDirectory/Reason in the CMRevoke schema (eda-xp CMRevoke_01p10.xsd).
+const maxRevokeReason = 50
+
+// revokeReason cleans the optional reason of a revoke like a mail subject (mailtemplate.SanitizeSubject): control
+// characters (also line breaks and tabs) become a space, format characters and characters XML 1.0 does not allow are
+// dropped, runs of white space become one space, the ends are trimmed (as eda-xp's RevokeReason). Empty
+// means none. A longer reason is refused rather than cut, so the grid operator never gets a text the user did not write.
+func revokeReason(raw string) (*string, *model.VfeegError) {
+	reason := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsControl(r):
+			return ' '
+		case unicode.Is(unicode.Cf, r) || !xmlChar(r):
+			return -1 // format characters (U+200B, U+FEFF, U+202E …) and what XML 1.0 does not allow are dropped
+		}
+		return r
+	}, raw)), " ")
+	if reason == "" {
+		return nil, nil
+	}
+	if utf8.RuneCountInString(reason) > maxRevokeReason {
+		return nil, model.ErrRevokeReason(fmt.Errorf("Die Begründung ist zu lang (höchstens %d Zeichen).", maxRevokeReason))
+	}
+	return &reason, nil
+}
+
+// xmlChar reports whether XML 1.0 allows the character (Char production); eda-xp drops the same ones.
+func xmlChar(r rune) bool {
+	return r == 0x9 || r == 0xA || r == 0xD || (r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0x10FFFF)
+}
+
+// rejectRevoke answers a revoke request with invalid input: 400, logged once at warn (the input itself is not logged).
+func rejectRevoke(ctx context.Context, w http.ResponseWriter, tenant string, e *model.VfeegError) {
+	log.WithContext(ctx).WithField("tenant", tenant).WithField("code", e.Code).Warn("revoke refused: " + e.Error())
+	respondWithUserText(w, http.StatusBadRequest, e)
 }
 
 func (h *MeteringHandler) removeMeteringPoint() middleware.JWTHandlerFunc {
@@ -755,29 +785,7 @@ func (h *MeteringHandler) requestChangePartitionFactor() middleware.JWTHandlerFu
 			return
 		}
 
-		if err = assertPartitionFactorMeters(r.Context(), h.db, tenant, request.MeteringPoints); err != nil {
-			respondWith(r.Context(), w, http.StatusBadRequest, tenant, err)
-			return
-		}
-
-		eeg, err := h.db.GetEegById(r.Context(), tenant)
-		if err != nil {
-			respondWith(r.Context(), w, http.StatusBadRequest, tenant, model.ErrGetEeg(err))
-			return
-		}
-
-		if eeg.Online {
-			if err = mqttclient.ChangePartitionFactor(eeg, request.MeteringPoints); err != nil {
-				log.WithContext(r.Context()).WithField("tenant", tenant).WithError(err).Errorf("failed to request metering point PRTFACT for %d metering point(s)", len(request.MeteringPoints))
-				respondWith(r.Context(), w, http.StatusInternalServerError, tenant, err)
-				return
-			}
-		} else {
-			log.WithContext(r.Context()).WithField("tenant", tenant).Warnf("Offline EEG want to change partitions of %d metering point(s)", len(request.MeteringPoints))
-			respondWithStatus(w, http.StatusNotFound)
-			return
-		}
-		respondWithStatus(w, http.StatusNoContent)
+		sendPartitionFactorChange(w, r, h.db, tenant, request.MeteringPoints, http.StatusNoContent)
 	}
 }
 

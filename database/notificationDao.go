@@ -218,33 +218,40 @@ func (db *sqlDatabase) collapsedNotifications(ctx context.Context, tenant string
 
 func (db *sqlDatabase) SaveHistory(tenant string, code model.EbMsMessageType, conversationId, role, dir string, protocol model.EdaProtocol, msg interface{}) error {
 
-	var err error
-	var msgBytes []byte
-	if msgBytes, err = json.Marshal(msg); err == nil {
-		if err = saveEdaHistory(db.db, &model.EdaProcessHistory{
-			Tenant:         tenant,
-			ConversationId: conversationId,
-			ProcessType:    code,
-			Date:           civil.DateTime{},
-			Protocol:       null.StringFrom(string(protocol)),
-			Issuer:         role,
-			MessageByte:    msgBytes,
-			MessageMap:     nil,
-			Direction:      dir,
-		}); err != nil {
-			logrus.Error(err)
-			return err
-		}
+	msgBytes, err := json.Marshal(msg)
+	if err != nil {
+		// the callers ignore the result: without the log the entry was lost silently (backend 261128-mm5)
+		logrus.WithError(err).WithFields(logrus.Fields{"tenant": tenant, "conversationId": conversationId}).
+			Error("History message not serializable, entry not saved")
+		return err
+	}
+	if err = saveEdaHistory(db.db, &model.EdaProcessHistory{
+		Tenant:         tenant,
+		ConversationId: conversationId,
+		ProcessType:    code,
+		Date:           civil.DateTime{},
+		Protocol:       null.StringFrom(string(protocol)),
+		Issuer:         role,
+		MessageByte:    msgBytes,
+		MessageMap:     nil,
+		Direction:      dir,
+	}); err != nil {
+		logrus.Error(err)
+		return err
 	}
 	return nil
 }
+
+// findHistoryMessageQuery is the SELECT of FindHistoryMessage; the index processhistory_tenant_conversation_idx
+// serves it (platform#282).
+const findHistoryMessageQuery = `SELECT message FROM base.processhistory
+		WHERE tenant = $1 AND "conversationId" = $2 AND type = $3 ORDER BY date DESC LIMIT 1`
 
 // FindHistoryMessage returns the latest message of the given type in a conversation of the tenant, in either
 // direction, or nil when there is none.
 func (db *sqlDatabase) FindHistoryMessage(ctx context.Context, tenant, conversationId string, code model.EbMsMessageType) (*model.EbmsMessage, error) {
 	var raw []byte
-	err := db.db.GetContext(ctx, &raw, `SELECT message FROM base.processhistory
-		WHERE tenant = $1 AND "conversationId" = $2 AND type = $3 ORDER BY date DESC LIMIT 1`, tenant, conversationId, code)
+	err := db.db.GetContext(ctx, &raw, findHistoryMessageQuery, tenant, conversationId, code)
 	if errors.Is(err, dbsql.ErrNoRows) {
 		return nil, nil
 	}
@@ -264,8 +271,24 @@ func (db *sqlDatabase) FetchEdaHistory(ctx context.Context, tenant, protocol str
 
 func saveEdaHistory(db *sqlx.DB, history *model.EdaProcessHistory) error {
 	sql, _, err := pgDialect.Insert("base.processhistory").Rows(history).ToSQL()
+	if err != nil {
+		return err
+	}
 	_, err = db.Exec(sql)
 	return err
+}
+
+// edaHistorySelect is the SELECT of fetchEdaHistory; the index processhistory_tenant_protocol_date_idx serves it
+// (platform#282).
+func edaHistorySelect(tenant string, protocols []string, startDate, endDate civil.Date) *goqu.SelectDataset {
+	return pgDialect.From("base.processhistory").Select(&[]model.EdaProcessHistory{}).
+		Order(goqu.I("date").Asc()).
+		Where(
+			goqu.C("tenant").Eq(tenant),
+			goqu.C("protocol").Eq(protocols),
+			// end exclusive: web asks [first day, end) with end = 00:00 of the day after the last day
+			// (backend 261128-mm2; before web 261128-mm1 web sent last day + 24 h, short on the autumn DST day)
+			goqu.C("date").Gte(startDate), goqu.C("date").Lt(endDate))
 }
 
 func fetchEdaHistory(ctx context.Context, db *sqlx.DB, tenant, protocol string, start, end int64, pageSize uint) (interface{} /*map[string]map[string][]model.EdaProcessHistory*/, error) {
@@ -274,20 +297,17 @@ func fetchEdaHistory(ctx context.Context, db *sqlx.DB, tenant, protocol string, 
 
 	protocolArray := strings.Split(protocol, ";")
 	h := []model.EdaProcessHistory{}
-	block := pgDialect.From("base.processhistory").Select(&h).
-		Order(goqu.I("date").Asc()).
-		Where(
-			goqu.C("tenant").Eq(tenant), /*goqu.C("protocol").IsNotNull(),*/
-			goqu.C("protocol").Eq(protocolArray),
-			goqu.C("date").Between(goqu.Range(startDate, endDate)))
+	block := edaHistorySelect(tenant, protocolArray, startDate, endDate)
 
 	if pageSize > 0 {
-		block.Limit(pageSize + 1)
+		block = block.Limit(pageSize + 1) // goqu datasets are immutable: without the assignment the limit was lost
 	}
 
 	stmt, _, err := block.ToSQL()
+	if err != nil {
+		return nil, err
+	}
 
-	//fmt.Printf("STMT: %v\n", stmt)
 	err = db.Select(&h, stmt)
 	if err != nil && err != dbsql.ErrNoRows {
 		logrus.WithContext(ctx).WithError(err).WithField("SQL", "SELECT").Error("Query History failed")
@@ -301,7 +321,16 @@ func fetchEdaHistory(ctx context.Context, db *sqlx.DB, tenant, protocol string, 
 	out := map[string]map[string][]model.EdaProcessHistory{}
 	for i := 0; i < resultSize; i++ {
 		e := h[i]
-		err = json.Unmarshal(e.MessageByte, &e.MessageMap)
+		// a broken message (no JSON object, or JSON null) skips its row, the rest of the history is still answered
+		// (backend 261128-mm4)
+		if err := json.Unmarshal(e.MessageByte, &e.MessageMap); err != nil || e.MessageMap == nil {
+			if err == nil {
+				err = errors.New("message is JSON null")
+			}
+			logrus.WithContext(ctx).WithError(err).WithFields(logrus.Fields{"tenant": tenant,
+				"conversationId": e.ConversationId}).Warn("History message unreadable, entry skipped")
+			continue
+		}
 		if ci, ok := out[e.Protocol.String]; ok {
 			ci[e.ConversationId] = append(ci[e.ConversationId], e)
 		} else {
@@ -341,7 +370,7 @@ func fetchEdaHistory(ctx context.Context, db *sqlx.DB, tenant, protocol string, 
 		Data: out,
 	}
 
-	return result, err
+	return result, nil
 }
 
 func createNotification(db sqlx.Execer, tenant, notification string,

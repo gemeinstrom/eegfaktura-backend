@@ -183,7 +183,7 @@ func TestUpdateMeteringPointPartial_gridOperator(t *testing.T) {
 	// full update: derived from the number in the path, the client's value is ignored even with
 	// an empty or different number in the body
 	_, participantId, _ := gridOperator(renamed)
-	require.NoError(t, db.UpdateMeteringPoint(ctx, tenant, "test", participantId, renamed, &model.MeteringPoint{
+	require.NoError(t, db.UpdateMeteringPoint(ctx, tenant, "test", participantId, renamed, true, &model.MeteringPoint{
 		MeteringPoint: "", GridOperatorId: null.StringFrom("AT009999"), GridOperatorName: null.StringFrom("manuell"),
 		Status: model.S_ACTIVE, State: &model.MeterState{},
 	}))

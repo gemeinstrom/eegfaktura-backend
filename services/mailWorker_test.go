@@ -82,18 +82,21 @@ func TestMailWorker_KeepsTheOrder(t *testing.T) {
 
 func TestMailWorker_ResultHandling(t *testing.T) {
 	n := &fakeNotifier{}
-	w := NewMailWorker(2)
+	w := NewMailWorker(3)
 	w.Start()
 	w.Enqueue(oneMail(n, func() error { return errors.New("smtp down") }))
 	w.Enqueue(oneMail(n, func() error { return fmt.Errorf("%w (late)", ErrMailUnconfirmed) }))
+	w.Enqueue(oneMail(n, func() error { return fmt.Errorf("%w (deadline)", ErrMailUnknown) }))
 	assert.Equal(t, 0, w.Stop(mailTestWait, mailTestWait))
 
-	require.Len(t, n.entries, 2)
+	require.Len(t, n.entries, 3)
 	assert.Equal(t, "smtp down", n.entries[0].Message)
 	assert.Equal(t, "AT001", n.entries[0].Identifier)
 	assert.Equal(t, "W_MAIL_UNCONFIRMED", n.entries[1].MessageCode)
 	assert.Equal(t, ErrMailUnconfirmed.Error(), n.entries[1].Message)
-	assert.Equal(t, []string{"TE000001", "TE000001"}, n.tenants)
+	assert.Equal(t, "W_MAIL_UNCONFIRMED", n.entries[2].MessageCode)
+	assert.Equal(t, ErrMailUnknown.Error(), n.entries[2].Message)
+	assert.Equal(t, []string{"TE000001", "TE000001", "TE000001"}, n.tenants)
 }
 
 func TestMailWorker_JobContextOutlivesTheCaller(t *testing.T) {
@@ -221,6 +224,7 @@ func TestMailJob_Dedupe(t *testing.T) {
 	}{
 		"sent: the next tenant does not send it again":        {nil, 1, 0},
 		"not confirmed: the next tenant does not send it":     {unconfirmed, 1, 1},
+		"no answer in time: not sent again either":            {fmt.Errorf("%w (deadline)", ErrMailUnknown), 1, 1},
 		"partly delivered (261031-mm5): not sent again":       {checkRejectedRecipients([]string{"x@invalid"}), 1, 1},
 		"real failure: the next tenant tries, so it can work": {errors.New("smtp down"), 2, 1},
 	} {

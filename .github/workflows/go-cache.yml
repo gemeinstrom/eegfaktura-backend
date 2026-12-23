@@ -1,0 +1,85 @@
+# Go cache for the PR checks: on a push to master, builds what the unit job and the full suite of pr-checks.yml
+# build (no test runs) and saves the module and build cache under the key they restore. A pull request's caches are
+# visible to that pull request only, the default branch's to all, so with this a pull request starts warm.
+# The key changes with go.sum and the Go version; while it exists the job stops after the lookup. Packages changed
+# since then are rebuilt by the checks; the standard library and the modules come from the cache.
+# GO_VERSION and PROTOC_* must match pr-checks.yml (another version gives a key the checks never ask for).
+# Actions pinned by commit SHA, the same as in pr-checks.yml.
+
+name: Go cache
+
+on:
+  push:
+    branches: [master]
+    paths-ignore: ['CHANGELOG.md', 'changelog.d/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: '1.26.10'
+  PROTOC_VERSION: '29.3'
+  PROTOC_SHA256: '3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a'
+
+jobs:
+  cache:
+    name: Go cache for pull requests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Look up the cache
+        id: lookup
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-test-${{ runner.os }}-go${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+          lookup-only: true
+
+      - name: Set up Go
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Go cache
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-test-${{ runner.os }}-go${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-test-${{ runner.os }}-go${{ env.GO_VERSION }}-
+
+      - name: Generate code
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSLo "$RUNNER_TEMP/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          echo "${PROTOC_SHA256}  $RUNNER_TEMP/protoc.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          gopath="$(go env GOPATH)"
+          export PATH="$RUNNER_TEMP/protoc/bin:$gopath/bin:$PATH"
+          # inside the module: the generator versions come from go.mod
+          make tools generate
+
+      - name: Build what the checks build (no test runs)
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          go test -count=1 -run '^$' -exec /bin/true ./...
+          go test -race -count=1 -run '^$' -exec /bin/true ./...
