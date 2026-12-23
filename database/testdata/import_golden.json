@@ -1,0 +1,427 @@
+{
+  "log": {
+    "operation": "Excel Master Data Import",
+    "messages": [
+      {
+        "kind": "WARNING",
+        "metering_point": "Alice Alpha",
+        "message_code": "W_DEBIT_TYPE_CONFLICT",
+        "message": "Zeile 4, Spalte „Einzugsart“: Das Mitglied hat in mehreren Zeilen verschiedene Einzugsarten (CORE, B2B). Ein neues Mitglied bekommt die erste."
+      },
+      {
+        "kind": "ERROR",
+        "metering_point": "Bob Beta",
+        "message_code": "E_UNDEFINED_0",
+        "message": "Zeile 5, Spalte „Email“: Die E-Mail-Adresse „a@b“ ist ungültig. Ein neues Mitglied wird ohne E-Mail-Adresse angelegt."
+      },
+      {
+        "kind": "ERROR",
+        "metering_point": "Carl Gamma",
+        "message_code": "E_UNDEFINED_0",
+        "message": "Zeile 6, Spalte „Email“: Die E-Mail-Adresse „no-address“ ist ungültig. Ein neues Mitglied wird ohne E-Mail-Adresse angelegt."
+      },
+      {
+        "kind": "ERROR",
+        "metering_point": "AT0099990000000000000000000000005",
+        "message_code": "E_COUNTERPOINT_1001",
+        "message": "Zeile 7, Spalte „Energierichtung“: Der Wert „SIDEWAYS“ ist unbekannt (erlaubt: CONSUMPTION für Verbrauch, GENERATION für Erzeugung oder leer für Verbrauch). Die Zeile wurde nicht importiert."
+      },
+      {
+        "kind": "ERROR",
+        "metering_point": "Emil Epsilon",
+        "message_code": "E_PARTICIPANT_1000",
+        "message": "Zeile 8, Spalte „Zählpunktstatus“: Der Zählpunktstatus „BROKEN“ ist unbekannt (erlaubt: ACTIVE, ACTIVATED, REGISTERED, NEW). Die Zeile wurde nicht importiert."
+      },
+      {
+        "kind": "ERROR",
+        "metering_point": "AT0099990000000000000000000000",
+        "message_code": "E_COUNTERPOINT_1000",
+        "message": "Zeile 9, Spalte „Zählpunkt“: Die Zählpunktnummer muss 33 Zeichen lang sein (gefunden: 30). Der Zählpunkt wurde nicht importiert."
+      },
+      {
+        "kind": "ERROR",
+        "metering_point": "AT0099990000000000000000000000008",
+        "message_code": "E_PARTICIPANT_1001",
+        "message": "Zeile 10, Spalte „Name 1“: „Name 1“ fehlt oder ist zu kurz, und „Name 2“ (Einwortname) lässt sich nicht in Nachname und Vorname teilen. Die Zeile wurde nicht importiert."
+      },
+      {
+        "kind": "ERROR",
+        "metering_point": "AT00999900000TC000009000000000999",
+        "message_code": "E_COMMUNITY_1000",
+        "message": "Zeile 11, Spalte „Gemeinschafts-ID“: Die Gemeinschafts-ID AT00999900000TC000009000000000999 passt nicht zu dieser Gemeinschaft (AT00999900000TC000009000000000001). Diese und alle weiteren Zeilen mit dieser ID wurden nicht importiert. Falsche Datei oder falsche Gemeinschaft ausgewählt?"
+      },
+      {
+        "kind": "ERROR",
+        "metering_point": "",
+        "message_code": "E_COMMUNITY_1000",
+        "message": "Zeile 12, Spalte „Gemeinschafts-ID“: Die Gemeinschafts-ID fehlt. Sie muss in jeder Zeile stehen und zu dieser Gemeinschaft passen (AT00999900000TC000009000000000001). Diese und alle weiteren Zeilen ohne ID wurden nicht importiert."
+      }
+    ]
+  },
+  "participants": [
+    {
+      "participantNumber": "001",
+      "businessRole": "EEG_PRIVATE",
+      "firstname": "Alice",
+      "lastname": "Alpha",
+      "titleBefore": "",
+      "titleAfter": "",
+      "participantSince": "2023-06-15",
+      "vatNumber": "ATU12345678",
+      "taxNumber": null,
+      "companyRegisterNumber": null,
+      "meters": [
+        {
+          "meteringPoint": "AT0099990000000000000000000000001",
+          "consentId": null,
+          "transformer": null,
+          "direction": "CONSUMPTION",
+          "status": "ACTIVE",
+          "statusCode": null,
+          "tariff_id": null,
+          "equipmentNumber": null,
+          "equipmentName": null,
+          "inverterid": null,
+          "street": "Weg",
+          "streetNumber": "7",
+          "city": "Linz",
+          "zip": "4020",
+          "registeredSince": "2024-01-01",
+          "modifiedAt": "0001-01-01T00:00:00",
+          "modifiedBy": null,
+          "gridOperatorId": "AT009999",
+          "gridOperatorName": "AT009999",
+          "processState": "ACTIVE",
+          "participantState": {
+            "activeSince": "2024-01-01",
+            "inactiveSince": "2999-12-31",
+            "gaps": []
+          },
+          "partFact": 50,
+          "allocationFactor": null,
+          "techCode": null,
+          "fuelCode": null
+        },
+        {
+          "meteringPoint": "AT0099990000000000000000000000002",
+          "consentId": null,
+          "transformer": null,
+          "direction": "GENERATION",
+          "status": "ACTIVE",
+          "statusCode": null,
+          "tariff_id": null,
+          "equipmentNumber": null,
+          "equipmentName": null,
+          "inverterid": null,
+          "street": "Weg",
+          "streetNumber": "7",
+          "city": "Linz",
+          "zip": "4020",
+          "registeredSince": "2024-01-01",
+          "modifiedAt": "0001-01-01T00:00:00",
+          "modifiedBy": null,
+          "gridOperatorId": "AT009999",
+          "gridOperatorName": "AT009999",
+          "processState": "ACTIVE",
+          "participantState": {
+            "activeSince": "2024-01-01",
+            "inactiveSince": "2999-12-31",
+            "gaps": []
+          },
+          "partFact": 75,
+          "allocationFactor": null,
+          "techCode": null,
+          "fuelCode": null
+        }
+      ],
+      "tariffId": null,
+      "status": "ACTIVE",
+      "contact": {
+        "phone": "0660 1",
+        "email": "alice@example.org"
+      },
+      "billingAddress": {
+        "type": "BILLING",
+        "street": "Weg",
+        "streetNumber": "7",
+        "zip": "4020",
+        "city": "Linz"
+      },
+      "residentAddress": {
+        "type": "RESIDENCE",
+        "street": "Weg",
+        "streetNumber": "7",
+        "zip": "4020",
+        "city": "Linz"
+      },
+      "accountInfo": {
+        "iban": "AT611904300234573201",
+        "owner": "Alice Alpha",
+        "bankName": "Testbank",
+        "mandateReference": "MAND-1",
+        "mandateDate": "2024-02-01",
+        "sepaDirectDebit": "CORE"
+      }
+    },
+    {
+      "participantNumber": "002",
+      "businessRole": "EEG_PRIVATE",
+      "firstname": "Bob",
+      "lastname": "Beta",
+      "titleBefore": "",
+      "titleAfter": "",
+      "participantSince": "2024-01-01",
+      "vatNumber": null,
+      "taxNumber": null,
+      "companyRegisterNumber": null,
+      "meters": [
+        {
+          "meteringPoint": "AT0099990000000000000000000000003",
+          "consentId": null,
+          "transformer": null,
+          "direction": "CONSUMPTION",
+          "status": "INIT",
+          "statusCode": null,
+          "tariff_id": null,
+          "equipmentNumber": null,
+          "equipmentName": null,
+          "inverterid": null,
+          "street": "Weg",
+          "streetNumber": "7",
+          "city": "Linz",
+          "zip": "4020",
+          "registeredSince": "<1 January>",
+          "modifiedAt": "0001-01-01T00:00:00",
+          "modifiedBy": null,
+          "gridOperatorId": "AT009999",
+          "gridOperatorName": "AT009999",
+          "processState": "NEW",
+          "participantState": {
+            "activeSince": "<1 January>",
+            "inactiveSince": "2999-12-31",
+            "gaps": []
+          },
+          "partFact": 50,
+          "allocationFactor": null,
+          "techCode": null,
+          "fuelCode": null
+        }
+      ],
+      "tariffId": null,
+      "status": "NEW",
+      "contact": {
+        "phone": "",
+        "email": null
+      },
+      "billingAddress": {
+        "type": "BILLING",
+        "street": "Weg",
+        "streetNumber": "7",
+        "zip": "4020",
+        "city": "Linz"
+      },
+      "residentAddress": {
+        "type": "RESIDENCE",
+        "street": "Weg",
+        "streetNumber": "7",
+        "zip": "4020",
+        "city": "Linz"
+      },
+      "accountInfo": {
+        "iban": "",
+        "owner": "",
+        "bankName": "",
+        "mandateReference": null,
+        "mandateDate": null,
+        "sepaDirectDebit": null
+      }
+    },
+    {
+      "participantNumber": "003",
+      "businessRole": "EEG_PRIVATE",
+      "firstname": "Carl",
+      "lastname": "Gamma",
+      "titleBefore": "",
+      "titleAfter": "",
+      "participantSince": "<today>",
+      "vatNumber": null,
+      "taxNumber": null,
+      "companyRegisterNumber": null,
+      "meters": [
+        {
+          "meteringPoint": "AT0099990000000000000000000000004",
+          "consentId": null,
+          "transformer": null,
+          "direction": "CONSUMPTION",
+          "status": "ACTIVE",
+          "statusCode": null,
+          "tariff_id": null,
+          "equipmentNumber": null,
+          "equipmentName": null,
+          "inverterid": null,
+          "street": "Weg",
+          "streetNumber": "7",
+          "city": "Linz",
+          "zip": "4020",
+          "registeredSince": "2022-06-01",
+          "modifiedAt": "0001-01-01T00:00:00",
+          "modifiedBy": null,
+          "gridOperatorId": "AT009999",
+          "gridOperatorName": "AT009999",
+          "processState": "ACTIVE",
+          "participantState": {
+            "activeSince": "2022-06-01",
+            "inactiveSince": "2999-12-31",
+            "gaps": []
+          },
+          "partFact": 51,
+          "allocationFactor": null,
+          "techCode": null,
+          "fuelCode": null
+        }
+      ],
+      "tariffId": null,
+      "status": "ACTIVE",
+      "contact": {
+        "phone": "",
+        "email": null
+      },
+      "billingAddress": {
+        "type": "BILLING",
+        "street": "Weg",
+        "streetNumber": "7",
+        "zip": "4020",
+        "city": "Linz"
+      },
+      "residentAddress": {
+        "type": "RESIDENCE",
+        "street": "Weg",
+        "streetNumber": "7",
+        "zip": "4020",
+        "city": "Linz"
+      },
+      "accountInfo": {
+        "iban": "",
+        "owner": "",
+        "bankName": "",
+        "mandateReference": null,
+        "mandateDate": null,
+        "sepaDirectDebit": null
+      }
+    },
+    {
+      "participantNumber": "006",
+      "businessRole": "EEG_PRIVATE",
+      "firstname": "Fritz",
+      "lastname": "Phi",
+      "titleBefore": "",
+      "titleAfter": "",
+      "participantSince": "<today>",
+      "vatNumber": null,
+      "taxNumber": null,
+      "companyRegisterNumber": null,
+      "meters": [],
+      "tariffId": null,
+      "status": "ACTIVE",
+      "contact": {
+        "phone": "",
+        "email": null
+      },
+      "billingAddress": {
+        "type": "BILLING",
+        "street": "Weg",
+        "streetNumber": "7",
+        "zip": "4020",
+        "city": "Linz"
+      },
+      "residentAddress": {
+        "type": "RESIDENCE",
+        "street": "Weg",
+        "streetNumber": "7",
+        "zip": "4020",
+        "city": "Linz"
+      },
+      "accountInfo": {
+        "iban": "",
+        "owner": "",
+        "bankName": "",
+        "mandateReference": null,
+        "mandateDate": null,
+        "sepaDirectDebit": null
+      }
+    },
+    {
+      "participantNumber": "010",
+      "businessRole": "EEG_PRIVATE",
+      "firstname": "Greta",
+      "lastname": "Gimel",
+      "titleBefore": "",
+      "titleAfter": "",
+      "participantSince": "2020-12-31",
+      "vatNumber": null,
+      "taxNumber": null,
+      "companyRegisterNumber": null,
+      "meters": [
+        {
+          "meteringPoint": "AT0099990000000000000000000000011",
+          "consentId": null,
+          "transformer": null,
+          "direction": "CONSUMPTION",
+          "status": "ACTIVE",
+          "statusCode": null,
+          "tariff_id": null,
+          "equipmentNumber": null,
+          "equipmentName": null,
+          "inverterid": null,
+          "street": "Weg",
+          "streetNumber": "7",
+          "city": "Linz",
+          "zip": "4020",
+          "registeredSince": "2021-04-30",
+          "modifiedAt": "0001-01-01T00:00:00",
+          "modifiedBy": null,
+          "gridOperatorId": "AT009999",
+          "gridOperatorName": "AT009999",
+          "processState": "ACTIVE",
+          "participantState": {
+            "activeSince": "2021-04-30",
+            "inactiveSince": "2999-12-31",
+            "gaps": []
+          },
+          "partFact": 100,
+          "allocationFactor": null,
+          "techCode": null,
+          "fuelCode": null
+        }
+      ],
+      "tariffId": null,
+      "status": "ACTIVE",
+      "contact": {
+        "phone": "",
+        "email": "greta@example.org"
+      },
+      "billingAddress": {
+        "type": "BILLING",
+        "street": "Weg",
+        "streetNumber": "7",
+        "zip": "4020",
+        "city": "Linz"
+      },
+      "residentAddress": {
+        "type": "RESIDENCE",
+        "street": "Weg",
+        "streetNumber": "7",
+        "zip": "4020",
+        "city": "Linz"
+      },
+      "accountInfo": {
+        "iban": "",
+        "owner": "",
+        "bankName": "",
+        "mandateReference": null,
+        "mandateDate": null,
+        "sepaDirectDebit": null
+      }
+    }
+  ]
+}

@@ -23,7 +23,11 @@ import (
 
 // MailSendTimeout is the gRPC timeout for every mail send. The mail server (xp-connector) answers
 // only after it has handed the mail on; that took more than the former 5 s at times (30.10.2026).
-const MailSendTimeout = 30 * time.Second
+// It covers a send in which one SMTP step of the xp-connector hits its read timeout (connect 10 s, 20 s
+// per reply), so the backend gets its verdict: on 16.12.2026 its "not sent" (504) came after ~40 s, when
+// the former 30 s had already reported the mail as probably sent. The xp-connector has no limit for the
+// whole send; a relay slow on every step can still take longer, which is reported as ErrMailUnknown.
+const MailSendTimeout = 60 * time.Second
 
 // mailTimeout is a variable so tests can shorten it.
 var mailTimeout = MailSendTimeout
@@ -31,10 +35,15 @@ var mailTimeout = MailSendTimeout
 // connectTimeout is how long a send waits for the connection to the mail server (variable for tests).
 var connectTimeout = 5 * time.Second
 
-// ErrMailUnconfirmed: the request reached the mail server, but it did not answer within the
-// timeout. The mail was probably sent anyway, so the community must not simply send it again
-// (duplicates). The error wraps the original gRPC error. web shows it after "Mailversand nicht bestätigt:".
-var ErrMailUnconfirmed = errors.New("Zeitüberschreitung – die Mail wurde vermutlich trotzdem verschickt. Vor einem erneuten Versand bitte beim Empfänger nachfragen.")
+// ErrMailUnconfirmed: the mail server answered 202 "unconfirmed" (its SMTP read timeout hit after the
+// complete message): the relay most likely accepted the mail, so the community must not simply send it
+// again (duplicates). The error wraps the server's message. web shows it after "Mailversand nicht bestätigt:".
+var ErrMailUnconfirmed = errors.New("Der Mailserver hat den Versand nicht rechtzeitig bestätigt. Die Mail ist sehr wahrscheinlich angekommen – es ist nichts zu tun. Nur wenn der Empfänger sie nicht erhalten hat: erneut senden.")
+
+// ErrMailUnknown: the backend stopped waiting before the mail server answered. Whether the mail went
+// out is not known, so the community asks the recipient before sending it again. Same notification
+// code as ErrMailUnconfirmed; the error wraps the original gRPC error.
+var ErrMailUnknown = errors.New("Der Mailserver hat nicht rechtzeitig geantwortet. Ob die Mail verschickt wurde, ist unklar – bitte beim Empfänger nachfragen und sie nur erneut senden, wenn sie nicht angekommen ist.")
 
 // ErrMailPartlyDelivered: the mail server delivered the mail but refused some recipients.
 var ErrMailPartlyDelivered = errors.New("mail delivered, some recipients rejected")
@@ -44,12 +53,24 @@ var ErrMailPartlyDelivered = errors.New("mail delivered, some recipients rejecte
 const statusUnconfirmed = 202
 
 // sendError turns the error of a mail server call into the error for the caller: a timeout
-// becomes ErrMailUnconfirmed, every other error stays as it is. The caller logs it.
+// becomes ErrMailUnknown, every other error stays as it is. The caller logs it.
 func sendError(err error) error {
 	if status.Code(err) == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%w (%w)", ErrMailUnconfirmed, err)
+		return fmt.Errorf("%w (%w)", ErrMailUnknown, err)
 	}
 	return err
+}
+
+// UnconfirmedMailText is the notice for a send without a known result, and whether err is one: the
+// mail server answered "unconfirmed" (ErrMailUnconfirmed) or did not answer in time (ErrMailUnknown).
+func UnconfirmedMailText(err error) (string, bool) {
+	switch {
+	case errors.Is(err, ErrMailUnknown):
+		return ErrMailUnknown.Error(), true
+	case errors.Is(err, ErrMailUnconfirmed):
+		return ErrMailUnconfirmed.Error(), true
+	}
+	return "", false
 }
 
 // waitReady connects to the mail server before the request is sent, so a later timeout means the
@@ -72,7 +93,7 @@ func waitReady(conn *grpc.ClientConn) error {
 
 // MailErrorLevel is the log level for a failed mail send: warning when it is unconfirmed.
 func MailErrorLevel(err error) log.Level {
-	if errors.Is(err, ErrMailUnconfirmed) {
+	if _, ok := UnconfirmedMailText(err); ok {
 		return log.WarnLevel
 	}
 	return log.ErrorLevel
@@ -111,12 +132,12 @@ func mailServerError(message string) error {
 	}
 }
 
-// MailLogMessage is the notification entry for a failed mail send. An unconfirmed send gets the
-// text of ErrMailUnconfirmed (code W_MAIL_UNCONFIRMED) without the technical cause; every
-// other error keeps its text.
+// MailLogMessage is the notification entry for a failed mail send. A send without a known result
+// gets the text of ErrMailUnconfirmed or ErrMailUnknown (code W_MAIL_UNCONFIRMED) without the
+// technical cause; every other error keeps its text.
 func MailLogMessage(identifier string, err error) *model.LogMessage {
-	if errors.Is(err, ErrMailUnconfirmed) {
-		return model.NewLogMessage("WARNING", identifier, "W_MAIL_UNCONFIRMED", ErrMailUnconfirmed.Error())
+	if text, ok := UnconfirmedMailText(err); ok {
+		return model.NewLogMessage("WARNING", identifier, "W_MAIL_UNCONFIRMED", text)
 	}
 	return model.NewLogMessageFromVfeegError(identifier, err)
 }
@@ -186,8 +207,9 @@ func checkRejectedRecipients(rejected []string) error {
 	return nil
 }
 
-func sendHtmlInlineAttachment(sender, recipient, subject string, cc *string, htmlBody *bytes.Buffer, iContent []*Attachment, attachment *Attachment) error {
-	//conn, err := grpc.Dial(viper.GetString("services.mail-server"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+// callMailServer connects to the mail server and hands the client to call, which sends one request; the reply is
+// evaluated the same way for every kind of mail.
+func callMailServer(call func(context.Context, protobuf.SendMailServiceClient) (*protobuf.SendMailReply, error)) error {
 	conn, err := grpc.NewClient(viper.GetString("services.mail-server"), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
@@ -201,6 +223,24 @@ func sendHtmlInlineAttachment(sender, recipient, subject string, cc *string, htm
 	ctx, cancel := context.WithTimeout(context.Background(), mailTimeout)
 	defer cancel()
 
+	r, err := call(ctx, c)
+	if err != nil {
+		return sendError(err)
+	}
+	log.Infof("Response from MAIL-SERVER: status %d, rejected recipients %d", r.GetStatus(), len(r.GetRejectedRecipients()))
+	if r == nil {
+		return errors.New("error Send Mail")
+	}
+	if r.Status == statusUnconfirmed {
+		return fmt.Errorf("%w (%s)", ErrMailUnconfirmed, r.GetMessage())
+	}
+	if r.Status != 200 {
+		return mailServerError(r.GetMessage())
+	}
+	return checkRejectedRecipients(r.GetRejectedRecipients())
+}
+
+func sendHtmlInlineAttachment(sender, recipient, subject string, cc *string, htmlBody *bytes.Buffer, iContent []*Attachment, attachment *Attachment) error {
 	inlineContent := []*protobuf.Attachment{}
 	for i := range iContent {
 		inlineContent = append(inlineContent, &protobuf.Attachment{
@@ -229,21 +269,9 @@ func sendHtmlInlineAttachment(sender, recipient, subject string, cc *string, htm
 		request.Cc = cc
 	}
 
-	r, err := c.SendMailWithInlineAttachment(ctx, request)
-	if err != nil {
-		return sendError(err)
-	}
-	log.Infof("Response from MAIL-SERVER: status %d, rejected recipients %d", r.GetStatus(), len(r.GetRejectedRecipients()))
-	if r == nil {
-		return errors.New("error Send Mail")
-	}
-	if r.Status == statusUnconfirmed {
-		return fmt.Errorf("%w (%s)", ErrMailUnconfirmed, r.GetMessage())
-	}
-	if r.Status != 200 {
-		return mailServerError(r.GetMessage())
-	}
-	return checkRejectedRecipients(r.GetRejectedRecipients())
+	return callMailServer(func(ctx context.Context, c protobuf.SendMailServiceClient) (*protobuf.SendMailReply, error) {
+		return c.SendMailWithInlineAttachment(ctx, request)
+	})
 }
 
 func SendMailWithAttachment(sender, recipient, subject string, cc *string, htmlBody *bytes.Buffer, attachment *Attachment) error {
@@ -251,18 +279,6 @@ func SendMailWithAttachment(sender, recipient, subject string, cc *string, htmlB
 	if err != nil {
 		return err
 	}
-	conn, err := grpc.Dial(viper.GetString("services.mail-server"), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := waitReady(conn); err != nil {
-		return err
-	}
-	c := protobuf.NewSendMailServiceClient(conn)
-
-	ctx, cancel := context.WithTimeout(context.Background(), mailTimeout)
-	defer cancel()
 
 	request := &protobuf.SendMailRequest{
 		Sender:    sender,
@@ -281,19 +297,7 @@ func SendMailWithAttachment(sender, recipient, subject string, cc *string, htmlB
 		request.Cc = cc
 	}
 
-	r, err := c.SendMail(ctx, request)
-	if err != nil {
-		return sendError(err)
-	}
-	log.Infof("Response from MAIL-SERVER: status %d, rejected recipients %d", r.GetStatus(), len(r.GetRejectedRecipients()))
-	if r == nil {
-		return errors.New("error Send Mail")
-	}
-	if r.Status == statusUnconfirmed {
-		return fmt.Errorf("%w (%s)", ErrMailUnconfirmed, r.GetMessage())
-	}
-	if r.Status != 200 {
-		return mailServerError(r.GetMessage())
-	}
-	return checkRejectedRecipients(r.GetRejectedRecipients())
+	return callMailServer(func(ctx context.Context, c protobuf.SendMailServiceClient) (*protobuf.SendMailReply, error) {
+		return c.SendMail(ctx, request)
+	})
 }

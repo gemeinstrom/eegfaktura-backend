@@ -27,6 +27,8 @@ func TestRequestChangePartitionFactorRefusesForeignMeter(t *testing.T) {
 		{"meter of another community", `{"meteringPoints":[{"meter":"AT0030000000000000000000030041725","direction":"GENERATION","activation":"2022-01-01","partFact":1}]}`},
 		{"own and foreign meter", `{"meteringPoints":[{"meter":"AT0030000000000000000000000953016","direction":"GENERATION","activation":"2022-01-01","partFact":1},{"meter":"AT0030000000000000000000030041725","direction":"GENERATION","activation":"2022-01-01","partFact":1}]}`},
 		{"unknown meter", `{"meteringPoints":[{"meter":"AT0030000000000000000000099999999","direction":"GENERATION","activation":"2022-01-01","partFact":1}]}`},
+		// platform#297: one process per metering point, the same one twice would start two
+		{"own meter twice", `{"meteringPoints":[{"meter":"AT0030000000000000000000000953016","direction":"GENERATION","activation":"2022-01-01","partFact":1},{"meter":"AT0030000000000000000000000953016","direction":"GENERATION","activation":"2022-01-01","partFact":2}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, _ := http.NewRequest("POST", "/meteringpoint/changepartitionfactor", strings.NewReader(tc.data))

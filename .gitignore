@@ -1,3 +1,2 @@
 /vfeeg-backend
 /proto/*.pb.go
-/model/registration_model.go

@@ -73,6 +73,18 @@ func arrayToString(n []int16) string {
 	return strings.Join(IDs, ", ")
 }
 
+// historyRows counts the processhistory rows of a conversation under tenant (all tenants with ""); the test removes
+// them afterwards.
+func historyRows(t *testing.T, tenant, conversationId string) int {
+	t.Cleanup(func() {
+		_, err := testDB.DbInstance.Exec(`DELETE FROM base.processhistory WHERE "conversationId" = $1`, conversationId)
+		require.NoError(t, err)
+	})
+	var n int
+	require.NoError(t, testDB.DbInstance.Get(&n, `SELECT count(*) FROM base.processhistory WHERE ($1 = '' OR tenant = $1) AND "conversationId" = $2`, tenant, conversationId))
+	return n
+}
+
 func prepareCPListRecordMock(messageCode model.EbMsMessageType) ( /*recorder *RecorderMock,*/ msg model.SubscribeMessage, err error) {
 	msg = model.SubscribeMessage{
 		MessageCode: messageCode,
@@ -201,18 +213,19 @@ func TestProtcolCrMsgHandler(t *testing.T) {
 	msg := model.SubscribeMessage{
 		MessageCode: model.EBMS_ENERGY_FILE_RESPONSE,
 		Protocol:    model.CR_MSG,
-		Tenant:      "TE1000001",
+		Tenant:      "TE000002",
 		Payload:     model.EbmsMessage{},
 	}
 	err := json.Unmarshal([]byte(jsonString), &msg.Payload)
 	require.NoError(t, err)
-
-	//historyValue := map[string]interface{}{"meter": msg.Payload.Meter.MeteringPoint, "from": msg.Payload.Energy[0].Start, "to": msg.Payload.Energy[0].End}
-	//recorder.Mock.On(
-	//	"saveHistory", mock.Anything, "TE1000001", model.EBMS_ENERGY_FILE_RESPONSE, "AT003000202208191420233640008300242", "ADMIN", "IN", model.CR_MSG, historyValue).Return(nil)
+	msg.Payload.EcId = "AT00300000000TC000002000000000001"
+	conversationId := msg.Payload.ConversationId
+	require.Equal(t, 0, historyRows(t, msg.Tenant, conversationId))
 
 	protocolCrMsgHandler(context.Background(), msg)
-	//recorder.AssertExpectations(t)
+
+	// one history entry per energy block of the energy file response
+	assert.Equal(t, len(msg.Payload.Energy), historyRows(t, msg.Tenant, conversationId))
 }
 
 func TestProtocolCrReqPtHandler(t *testing.T) {
@@ -249,19 +262,27 @@ func TestProtocolCrReqPtHandler(t *testing.T) {
 			msg := model.SubscribeMessage{
 				MessageCode: m.messageType,
 				Protocol:    model.CR_REQ_PT,
-				Tenant:      "TE1000001",
+				Tenant:      "TE000002",
 				Payload:     model.EbmsMessage{},
 			}
 			err := json.Unmarshal([]byte(m.message), &msg.Payload)
 			require.NoError(t, err)
-
-			//recorder.Mock.On("saveNotification", mock.Anything, "TE1000001", msg.MessageCode, msg.Payload.Meters(), m.codes, model.CR_REQ_PT).Return(nil)
-			//// saveNotification(db *sqlx.DB, tenant string, code model.EbMsMessageType, meters []string, errCodes []int16, protocol model.EdaProtocol)
-			//
-			//recorder.Mock.On("saveHistory", mock.Anything, "TE1000001", msg.MessageCode, "AT003000202208191420233640008300242", "ADMIN", "IN", msg.Protocol, msg.Payload).Return(nil)
+			msg.Payload.EcId = "AT00300000000TC000002000000000001"
+			conversationId := msg.Payload.ConversationId
+			require.Equal(t, 0, historyRows(t, msg.Tenant, conversationId))
+			var lastNotification int
+			require.NoError(t, testDB.DbInstance.Get(&lastNotification, `SELECT coalesce(max(id), 0) FROM base.notification`))
+			t.Cleanup(func() {
+				_, err := testDB.DbInstance.Exec(`DELETE FROM base.notification WHERE id > $1`, lastNotification)
+				require.NoError(t, err)
+			})
 
 			protocolCrReqPtHandler(context.Background(), msg)
-			//recorder.AssertExpectations(t)
+
+			assert.Equal(t, 1, historyRows(t, msg.Tenant, conversationId))
+			var added int
+			require.NoError(t, testDB.DbInstance.Get(&added, `SELECT count(*) FROM base.notification WHERE id > $1 AND tenant = $2`, lastNotification, msg.Tenant))
+			assert.Equal(t, 1, added)
 		})
 	}
 }
@@ -304,7 +325,6 @@ func TestProtocolEcReqOnlHandler(t *testing.T) {
 				require.Equal(t, meterId, m.MeteringPoint)
 				assert.Nil(t, m.State.ActiveSince.Ptr())
 				assert.Nil(t, m.State.InactiveSince.Ptr())
-				//assert.Equal(t, civil.DateFor(2025, 4, 24), m.State.InactiveSince.Date)
 				assert.Equal(t, model.INIT, m.ProcessState)
 				assert.Equal(t, model.S_INIT, m.Status)
 			},
@@ -429,7 +449,6 @@ func TestProtocolEcReqOnlHandler(t *testing.T) {
 				require.Equal(t, meterId, m.MeteringPoint)
 				assert.Nil(t, m.State.ActiveSince.Ptr())
 				assert.Nil(t, m.State.InactiveSince.Ptr())
-				//assert.Equal(t, civil.DateFor(2025, 4, 24), m.State.InactiveSince.Date)
 				assert.Equal(t, model.INIT, m.ProcessState)
 				assert.Equal(t, model.S_INIT, m.Status)
 			},
@@ -477,25 +496,32 @@ func TestProtocolEcReqOnlHandler(t *testing.T) {
 }
 
 func TestProtocolEcReqOnlHandler1(t *testing.T) {
-
-	type test struct {
-		name    string
-		message model.SubscribeMessage
+	const meter = "AT0030000000000000000000000902309" // ACTIVE at TE000002 (seed)
+	meterState := func() string {
+		var state string
+		require.NoError(t, testDB.DbInstance.Get(&state, `SELECT status || '/' || process_state FROM base.meteringpoint
+			WHERE tenant = 'TE000002' AND metering_point_id = $1`, meter))
+		return state
 	}
 
-	tests := []test{
-		{
-			name:    "Ablehnung - competing process",
-			message: prepareMessage(t, model.EBMS_ONLINE_REG_REJECTION, []int16{PARTICIPATION_FACTOR_OF_100_WOULD_BE_EXCEEDED, COMPETING_PROCESSES}),
-		},
-	}
+	// the other request of a competing process rejects ours: the active metering point stays as it is
+	msg := prepareMessage(t, model.EBMS_ONLINE_REG_REJECTION, []int16{PARTICIPATION_FACTOR_OF_100_WOULD_BE_EXCEEDED, COMPETING_PROCESSES})
+	msg.Tenant = "TE000002"
+	msg.Payload.EcId = "AT00300000000TC000002000000000001"
+	msg.Payload.ResponseData[0].MeteringPoint = meter
+	before := meterState()
+	require.Equal(t, "ACTIVE/ACTIVE", before)
+	var lastNotification int
+	require.NoError(t, testDB.DbInstance.Get(&lastNotification, `SELECT coalesce(max(id), 0) FROM base.notification`))
+	t.Cleanup(func() {
+		_, err := testDB.DbInstance.Exec(`DELETE FROM base.notification WHERE id > $1`, lastNotification)
+		require.NoError(t, err)
+	})
 
-	ctx := context.Background()
-	for _, m := range tests {
-		t.Run(m.name, func(t *testing.T) {
-			protocolEcReqOnlHandler(ctx, m.message)
-		})
-	}
+	protocolEcReqOnlHandler(context.Background(), msg)
+
+	assert.Equal(t, before, meterState())
+	assert.Equal(t, 1, historyRows(t, msg.Tenant, msg.Payload.ConversationId))
 }
 
 func TestProtocolCmRevImpHandler(t *testing.T) {
@@ -516,7 +542,6 @@ func TestProtocolCmRevImpHandler(t *testing.T) {
 	}
 	for _, m := range tests {
 		t.Run(m.name, func(t *testing.T) {
-			//jsonString := `{"conversationId":"RC100298202308171692252620000000321","messageId":"AT003000202308170810324070187796715","sender":"AT003000","receiver":"RC100298","messageCode":"ZUSTIMMUNG_ECON","requestId":"XV3VFJN2","responseData":[{"meteringPoint":"AT0030000000000000000000000459143","responseCode":[175]}]}`
 			msg := model.SubscribeMessage{
 				MessageCode: m.messageType,
 				Protocol:    model.CM_REV_IMP,
@@ -526,40 +551,11 @@ func TestProtocolCmRevImpHandler(t *testing.T) {
 			err := json.Unmarshal([]byte(m.message), &msg.Payload)
 			require.NoError(t, err)
 
-			//mockDb.Mock.ExpectBegin()
-			//stmt := "SELECT (.+) FROM \"base\".\"eeg\" WHERE (.+)"
-			//rows := sqlmock.NewRows([]string{"tenant", "name", "description", "businessNr", "legal", "gridoperator_name", "communityId", "gridoperator_code", "rcNumber", "area", "allocationMode",
-			//	"settlementInterval", "providerBusinessNr", "street", "streetNumber", "zip", "city", "phone", "email", "website", "iban", "owner", "sepa", "bankName",
-			//	"taxNumber", "vatNumber", "online", "contactPerson"}).
-			//	AddRow("TE1000001", "test-eeg", "", "", "verein", "Netz-Test", "CC00000000000002221212121212", "EE000001", "RC100130",
-			//		"LOCAL", "DYNAMIC", "MONTHLY", 0, "Solargasse", "1", "1111", "Solarcity", "", "", "", "", "Max Mustermann", false, "Bankname", "", "", false, "Max Mustermann")
-			//mockDb.Mock.ExpectQuery(stmt).WillReturnRows(rows)
-			//
-			//paRows := sqlmock.NewRows([]string{"participantNumber", "firstname", "lastname", "role", "businessRole", "titleBefore", "titleAfter", "participantSince",
-			//	"vatNumber", "taxNumber", "status", "createdBy"}).
-			//	AddRow("001", "Max", "Mustermann", "EEG_USER", "EEG_PRIVATE", "", "", time.Date(2024, 1, 1, 0, 0, 0, 0, time.Local),
-			//		"1234", "5678", "ACTIVE", "test")
-			//mockDb.Mock.ExpectQuery(`SELECT (.+) FROM "base"."participant" WHERE (.+)`).WillReturnRows(paRows)
-			//mockDb.Mock.ExpectQuery(`SELECT (.+) FROM "base"."contactdetail" WHERE (.+)`).WillReturnRows(sqlmock.NewRows([]string{"phone"}).AddRow("11"))
-			//mockDb.Mock.ExpectQuery(`SELECT (.+) FROM "base"."bankaccount" WHERE (.+)`).WillReturnRows(sqlmock.NewRows([]string{"iban"}).AddRow("11"))
-			//mockDb.Mock.ExpectQuery(`SELECT (.+) FROM "base"."address" WHERE (.+)`).WillReturnRows(sqlmock.NewRows([]string{"type"}).AddRow("11"))
-			//mockDb.Mock.ExpectQuery(`SELECT (.+) FROM "base"."address" WHERE (.+)`).WillReturnRows(sqlmock.NewRows([]string{"type"}).AddRow("11"))
-			//mockDb.Mock.ExpectQuery(`SELECT (.+) FROM "base"."meteringpoint"(.+)`).WillReturnRows(sqlmock.NewRows([]string{"metering_point_id"}).AddRow("1212"))
-
-			//mockDb.Mock.ExpectExec("UPDATE (.+)").WillReturnResult(sqlmock.NewResult(1, 1))
-
-			//recorder.Mock.On("saveNotification", map[string]interface{}{
-			//	"type":           msg.MessageCode,
-			//	"meteringPoints": []string{"AT0030000000000000000000030042666"},
-			//	"responseCodes":  m.codes,
-			//}, msg.Tenant, "EDA_PROCESS", "ADMIN").Return(nil)
-			//recorder.Mock.On("saveNotification", mock.Anything, "TE1000001", msg.MessageCode, []string{"AT0030000000000000000000030042666"}, m.codes, model.CM_REV_IMP).Return(nil)
-			//
-			//recorder.Mock.On("saveHistory", mock.Anything, "TE1000001", msg.MessageCode, "AT003000202403310311592520011775087", "ADMIN", "IN", model.CM_REV_IMP, msg.Payload).Return(nil)
-
 			protocolCmRevImpHandler(context.Background(), msg)
-			//recorder.AssertExpectations(t)
 
+			// no community owns this RC number or metering point: nothing is recorded
+			// under no tenant: the handler records under the community's id, not msg.Tenant
+			assert.Equal(t, 0, historyRows(t, "", msg.Payload.ConversationId))
 		})
 	}
 

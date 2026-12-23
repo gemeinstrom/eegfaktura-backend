@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/jjeffery/civil"
@@ -8,26 +9,29 @@ import (
 	"gopkg.in/guregu/null.v4"
 )
 
-//func (ts EegParticipantState) MarshalJSON() ([]byte, error) {
-//	type Alias EegParticipantState
-//	if ts.Since == nil {
-//		return json.Marshal(&ts)
-//	}
-//
-//	return json.Marshal(&struct {
-//		*Alias
-//		Since int64 `json:"since"`
-//	}{
-//		Alias: (*Alias)(&ts),
-//		Since: (*ts.Since).UnixMilli(),
-//	})
-//}
+// MeterGap is a stretch of days (both included) in which the metering point was not part of the community
+// between two participations of the same member (platform#310). Read only.
+type MeterGap struct {
+	From civil.Date `json:"from"`
+	To   civil.Date `json:"to"`
+}
 
 type MeterState struct {
 	ActiveSince   civil.NullDate `json:"activeSince" goqu:"skipinsert"`
 	InactiveSince civil.NullDate `json:"inactiveSince" goqu:"skipinsert"`
 	Active        ProcessStatus  `json:"-" db:"-" goqu:"skipinsert"`
 	Flag          ProcessFlag    `json:"-" goqu:"skipinsert"`
+	// Gaps ascending, from base.meteringpoint_gap; always in the JSON ([] without a gap)
+	Gaps []MeterGap `json:"gaps" db:"-"`
+}
+
+// MarshalJSON writes gaps as [] instead of null.
+func (s MeterState) MarshalJSON() ([]byte, error) {
+	type plain MeterState
+	if s.Gaps == nil {
+		s.Gaps = []MeterGap{}
+	}
+	return json.Marshal(plain(s))
 }
 
 type EegParticipantBase struct {
@@ -202,13 +206,6 @@ type MeteringPoint struct {
 	TechCode null.String `json:"techCode,omitempty" db:"tech_code" goqu:"skipinsert,skipupdate"`
 	FuelCode null.String `json:"fuelCode,omitempty" db:"fuel_code" goqu:"skipinsert,skipupdate"`
 }
-
-//type MeteringPointOffline struct {
-//	*MeteringPoint
-//	Enabled        bool             `json:"enabled,omitempty"`
-//	ActivationMode RegistrationMode `json:"activationMode"`
-//	ActivationCode string           `json:"activationCode"`
-//}
 
 type ChangePartitionFactorRequest struct {
 	MeteringPoint  string        `json:"meter"`

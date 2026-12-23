@@ -135,7 +135,7 @@ func ecsKeys(groups []string, a slog.Attr) slog.Attr {
 // span.id and tenant.id are not on it: contextHandler writes them, once each.
 var allowedFields = map[string]bool{
 	"event.action": true, "event.outcome": true, "event.duration": true,
-	"http.request.method": true, "http.route": true, "http.response.status_code": true,
+	"http.request.method": true, "http.route": true, "http.route_params": true, "http.response.status_code": true,
 	"client.id": true, "graphql.operation.name": true,
 	"error.type": true, "error.message": true, "error.stack_trace": true,
 	"log.effective_level": true, "log.origin.function": true, "log.origin.file.name": true, "log.origin.file.line": true,
@@ -143,6 +143,7 @@ var allowedFields = map[string]bool{
 	"SQL": true, "STMT": true, "MSG": true, "PROTOCOL": true, "protocol": true,
 	"code": true, "command": true, "ecId": true, "participantId": true, "templates": true,
 	"sepaActiv": true, "settlementInterval": true,
+	"conversationId": true, // process history entry (database/notificationDao.go)
 	// settlement interval change (api/settlementInterval.go)
 	"event.reason": true, "settlementInterval.old": true, "settlementInterval.new": true, "settlementInterval.effectiveFrom": true,
 	// migration result (database/migrate.go)

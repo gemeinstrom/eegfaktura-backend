@@ -13,7 +13,7 @@ import (
 
 var RegistrationForParticipation = func(eeg *model.Eeg, meter *model.MeteringPoint, from *int64) error {
 
-	receiver, err := getReceiverFrom(eeg, meter)
+	receiver, err := ReceiverFor(eeg, meter)
 	if err != nil {
 		return err
 	}
@@ -33,16 +33,13 @@ func sendRegistrationForParticipation(eeg *model.Eeg, meter *model.MeteringPoint
 		ebmsMessage.Meter.Share = util.ToFixed(meter.AllocationFactor.Float64/100.0, 4)
 	}
 
-	//if err := SendEbmsMessage(ebmsMessage); err != nil {
-	//	return model.ErrEdaCommunication(err)
-	//}
 	Broker().SendMessage(ebmsMessage)
 	return nil
 }
 
 var RequestingEnergyData = func(eeg *model.Eeg, meter *model.MeteringPoint, fromDate, toDate int64) error {
 
-	receiver, err := getReceiverFrom(eeg, meter)
+	receiver, err := ReceiverFor(eeg, meter)
 	if err != nil {
 		return err
 	}
@@ -51,22 +48,20 @@ var RequestingEnergyData = func(eeg *model.Eeg, meter *model.MeteringPoint, from
 	ebmsMessage.Timeline = &model.Timeline{From: fromDate, To: toDate}
 
 	log.WithField("tenant", eeg.Id).Info("Start Metering sync")
-	//if err := SendEbmsMessage(ebmsMessage); err != nil {
-	//	return err
-	//}
 
 	Broker().SendMessage(ebmsMessage)
 	return nil
 }
 
-func RevokeMeteringPoint(eeg *model.Eeg, meter *model.MeteringPoint, consentEnd int64, reason *string) error {
+// a variable so that handler tests can record the call (like ChangePartitionFactor)
+var RevokeMeteringPoint = func(eeg *model.Eeg, meter *model.MeteringPoint, consentEnd int64, reason *string) error {
 
 	var reasonMsg string
 	if reason != nil {
 		reasonMsg = *reason
 	}
 
-	receiver, err := getReceiverFrom(eeg, meter)
+	receiver, err := ReceiverFor(eeg, meter)
 	if err != nil {
 		return err
 	}
@@ -76,9 +71,6 @@ func RevokeMeteringPoint(eeg *model.Eeg, meter *model.MeteringPoint, consentEnd 
 	ebmsMessage.Reason = reasonMsg
 
 	log.WithField("tenant", eeg.Id).Info("Revoke Meteringpoint")
-	//if err := SendEbmsMessage(ebmsMessage); err != nil {
-	//	return err
-	//}
 	Broker().SendMessage(ebmsMessage)
 	return nil
 }
@@ -96,9 +88,6 @@ func RequestingMeteringPointList(eeg *model.Eeg, receiver string, operators []st
 	ebmsMessage.Timeline = &model.Timeline{From: from, To: to}
 
 	log.WithField("tenant", eeg.Id).Info("Request MeteringPointList")
-	//if err := SendEbmsMessage(ebmsMessage); err != nil {
-	//	return model.ErrEdaCommunication(err)
-	//}
 	Broker().SendMessage(ebmsMessage)
 	RememberZpListRequester(eeg.CommunityId, eeg.Id)
 	return nil
@@ -141,48 +130,47 @@ func TakeZpListRequester(ecId string) (string, bool) {
 	return v.(string), true
 }
 
+// ChangePartitionFactor sends one ANFORDERUNG_CPF per metering point: grid operators reject a request that carries
+// several metering points (platform#297). All metering points are checked before anything is sent.
 var ChangePartitionFactor = func(eeg *model.Eeg, meterReq []*model.ChangePartitionFactorRequest) error {
-	operators := map[string][]model.Meter{}
-	var gridId string
-	//meterList := []model.Meter{}
+	type request struct {
+		gridId string
+		meter  model.Meter
+	}
+	requests := make([]request, 0, len(meterReq))
 	for _, m := range meterReq {
-		gridId = eeg.GridOperator
+		gridId := eeg.GridOperator
 		if m.GridOperatorId.Valid && len(m.GridOperatorId.ValueOrZero()) > 0 {
 			gridId = m.GridOperatorId.String
 		}
 		if gridId == "" {
 			return model.ErrEdaCommunication(errors.New("no Grid Operator specified"))
 		}
-
-		if _, ok := operators[gridId]; !ok {
-			operators[gridId] = []model.Meter{}
-		}
-
-		operators[gridId] = append(operators[gridId],
-			model.Meter{
-				MeteringPoint: m.MeteringPoint,
-				Direction:     m.Direction,
-				Activation:    m.Activation.Unix() * 1000,
-				PartFact:      m.PartFact,
-			})
+		requests = append(requests, request{gridId, model.Meter{
+			MeteringPoint: m.MeteringPoint,
+			Direction:     m.Direction,
+			Activation:    m.Activation.Unix() * 1000,
+			PartFact:      m.PartFact,
+		}})
 	}
 
-	for k, v := range operators {
-		ebmsMessage := createEbmsMessage(eeg, k, model.EBMS_REQ_CHANGE_PARTFACT)
+	for _, r := range requests {
+		ebmsMessage := createEbmsMessage(eeg, r.gridId, model.EBMS_REQ_CHANGE_PARTFACT)
 		ebmsMessage.EcType = eeg.Area
 		ebmsMessage.EcDisModel = model.AllocationModeType(eeg.AllocationMode)
-		ebmsMessage.MeterList = v
+		ebmsMessage.MeterList = []model.Meter{r.meter}
 
-		log.WithField("tenant", eeg.Id).Infof("Change Partition Factor. Grid operator %s, %d metering point(s)", k, len(v))
+		log.WithField("tenant", eeg.Id).Infof("Change Partition Factor. Grid operator %s, metering point %s", r.gridId, r.meter.MeteringPoint)
 		Broker().SendMessage(ebmsMessage)
 	}
 	return nil
 }
 
-// getReceiverFrom is the grid operator a message about the metering point goes to: with several grid operators
+// ReceiverFor is the grid operator a message about the metering point goes to: with several grid operators
 // possible (BEG, P2P, EVA) the one of the metering point, else, or when the metering point has none, the
-// community's; without either nothing is sent.
-func getReceiverFrom(eeg *model.Eeg, meter *model.MeteringPoint) (string, error) {
+// community's; without either nothing is sent. Callers outside use it to check all metering points before they
+// write or send anything.
+func ReceiverFor(eeg *model.Eeg, meter *model.MeteringPoint) (string, error) {
 	receiver := eeg.GridOperator
 	if meter != nil && model.HasMultipleGridOperators(eeg.Area) && meter.GridOperatorId.String != "" {
 		receiver = meter.GridOperatorId.String
@@ -193,17 +181,12 @@ func getReceiverFrom(eeg *model.Eeg, meter *model.MeteringPoint) (string, error)
 	return strings.ToUpper(receiver), nil
 }
 
-// ReceiverFor is getReceiverFrom for callers that check all metering points before they write or send anything.
-func ReceiverFor(eeg *model.Eeg, meter *model.MeteringPoint) (string, error) {
-	return getReceiverFrom(eeg, meter)
-}
-
 func createEbmsMessage(eeg *model.Eeg, receiver string, code model.EbMsMessageType) model.EbmsMessage {
 	return model.EbmsMessage{
 		Sender:   strings.ToUpper(eeg.RcNumber),
 		Receiver: receiver,
 		//Sender:      strings.ToUpper("sepp.gaug"),
-		//Receiver:    "obermueller.peter",
+		//Receiver:    "max.mustermann",
 		MessageCode: code,
 		EcId:        eeg.CommunityId,
 	}

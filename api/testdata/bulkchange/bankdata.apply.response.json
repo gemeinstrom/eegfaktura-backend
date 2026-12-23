@@ -1,0 +1,12 @@
+{
+  "changed": 1,
+  "skipped": [{"participantId": "d4450000-0000-4000-8000-000000000004", "reason": "CHANGED_SINCE_PREVIEW"}],
+  "rows": [
+    {"participantId": "d4450000-0000-4000-8000-000000000001", "participantNumber": "01", "name": "EEG Sechs",
+     "meterName": "TE000446", "community": {"tenant": "TE000446", "name": "EEG Sechs", "rcNumber": "RC100446"},
+     "oldText": "AT61 … 3201", "newText": "AT48 … 5864",
+     "oldValue": "9fb475420a1430a272fb5d51f369fd03ee55fb974e48906f6a605d5a1b048657",
+     "newValue": "238ab549ea39a43810d120f6e73bde279dfc0f0c2325d9d80f3b4aa24904b64a",
+     "fields": ["IBAN", "OWNER", "BANK_NAME"], "class": "CHANGED", "hints": ["DIRECT_DEBIT"]}
+  ]
+}

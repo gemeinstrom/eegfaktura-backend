@@ -21,7 +21,7 @@ func TestMemberWithoutEmailIsLoggedById(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(orig) })
 
 	eeg, participant := storedMailFixture()
-	participant.LastName = "Obermueller"
+	participant.LastName = "Mustermann"
 	participant.Contact.Email = null.String{}
 	send := func(string, string, string, *string, *bytes.Buffer, []*services.Attachment, *services.Attachment) error {
 		return nil
@@ -29,5 +29,5 @@ func TestMemberWithoutEmailIsLoggedById(t *testing.T) {
 	require.NoError(t, SendActivationMailFromTemplate(send, nil, "TE000300", "Aktivierung", eeg, participant, "activation-mail-template.toml"))
 
 	assert.Contains(t, out.String(), "Participant without email contact")
-	assert.NotContains(t, out.String(), "Obermueller")
+	assert.NotContains(t, out.String(), "Mustermann")
 }

@@ -1,11 +1,13 @@
 package eda
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
 
+	"at.ourproject/vfeeg-backend/logging/logtest"
 	"at.ourproject/vfeeg-backend/model"
 	mqttclient "at.ourproject/vfeeg-backend/mqtt"
 	"github.com/stretchr/testify/assert"
@@ -126,4 +128,16 @@ func historyCount(t *testing.T, tenant, conversationId string) int {
 	require.NoError(t, testDB.DbInstance.Get(&n, `SELECT count(*) FROM base.processhistory
 		WHERE tenant = $1 AND "conversationId" = $2`, tenant, conversationId))
 	return n
+}
+
+// loggedAction returns the lines of a logcapture.JSON buffer with the event.action.
+func loggedAction(t *testing.T, buf *bytes.Buffer, action string) []map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for _, l := range logtest.Lines(t, buf) {
+		if l["event.action"] == action {
+			found = append(found, l)
+		}
+	}
+	return found
 }

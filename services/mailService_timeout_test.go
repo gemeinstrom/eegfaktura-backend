@@ -18,9 +18,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// every mail send waits 30 s for the mail server (before: 5 s, 30 s only above 256 KB)
+// every mail send waits 60 s for the mail server, enough for one SMTP step of the xp-connector to hit
+// its read timeout (before: 30 s; 5 s, 30 s only above 256 KB)
 func TestMailSendTimeout(t *testing.T) {
-	assert.Equal(t, 30*time.Second, MailSendTimeout)
+	assert.Equal(t, 60*time.Second, MailSendTimeout)
 	assert.Equal(t, MailSendTimeout, mailTimeout)
 }
 
@@ -78,14 +79,17 @@ func sendBoth() map[string]error {
 
 const testMeter = "AT0030000000000000000000000000001"
 
-func TestSendMail_DeadlineExceededIsUnconfirmed(t *testing.T) {
+// The backend stopped waiting before the mail server answered: the mail may or may not have gone out
+// (16.12.2026: the server's later answer was "not sent"), so the notice is not "nothing to do".
+func TestSendMail_DeadlineExceededIsUnknown(t *testing.T) {
 	startFakeMailServer(t, &fakeMailServer{delay: 500 * time.Millisecond, reply: &protobuf.SendMailReply{Status: 200}}, 100*time.Millisecond)
 	for fn, err := range sendBoth() {
 		require.Error(t, err, fn)
-		assert.ErrorIs(t, err, ErrMailUnconfirmed, fn)
+		assert.ErrorIs(t, err, ErrMailUnknown, fn)
+		assert.NotErrorIs(t, err, ErrMailUnconfirmed, fn)
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err), fn+": the original error is kept")
 		lm := MailLogMessage(testMeter, err)
-		assert.Equal(t, "Zeitüberschreitung – die Mail wurde vermutlich trotzdem verschickt. Vor einem erneuten Versand bitte beim Empfänger nachfragen.", lm.Message, fn)
+		assert.Equal(t, "Der Mailserver hat nicht rechtzeitig geantwortet. Ob die Mail verschickt wurde, ist unklar – bitte beim Empfänger nachfragen und sie nur erneut senden, wenn sie nicht angekommen ist.", lm.Message, fn)
 		assert.Equal(t, "W_MAIL_UNCONFIRMED", lm.MessageCode, fn)
 		assert.Equal(t, testMeter, lm.Identifier, fn)
 		assert.Equal(t, "warning", MailErrorLevel(err).String(), fn)
@@ -182,6 +186,7 @@ func TestSendMail_NoHandshakeIsNotUnconfirmed(t *testing.T) {
 	for fn, err := range sendBoth() {
 		require.Error(t, err, fn)
 		assert.NotErrorIs(t, err, ErrMailUnconfirmed, fn)
+		assert.NotErrorIs(t, err, ErrMailUnknown, fn)
 		lm := MailLogMessage(testMeter, err)
 		assert.Equal(t, "E_UNDEFINED_0", lm.MessageCode, fn)
 		assert.Equal(t, "error", MailErrorLevel(err).String(), fn)

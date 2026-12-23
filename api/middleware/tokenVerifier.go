@@ -88,34 +88,18 @@ func verifyAndExtractClaims(ctx context.Context, token string) (*PlatformClaims,
 
 func GQLProtect(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		jwtToken, err := ParseBearerTokenFromHeader(r)
-		if err != nil {
-			logrus.WithContext(r.Context()).Printf("No Access_token in request or invalid Authorization: %v\n", err)
-			w.WriteHeader(http.StatusForbidden)
+		claims, verr := authenticate(r)
+		if verr != nil {
+			w.WriteHeader(verr.StatusCode)
 			return
 		}
 
-		claims, err := verifyAndExtractClaims(context.Background(), jwtToken)
-		if err != nil {
-			logrus.WithContext(r.Context()).WithError(err).Error("token verification failed")
+		tenant, ok := requestTenant(r, claims)
+		if !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		logging.SetClient(r.Context(), claims.Authorized)
-
-		//fmt.Printf("Claims: %+v\n", claims)
-		tenant := r.Header.Get("tenant")
-		if len(tenant) == 0 {
-			tenant = r.Header.Get("X-Tenant")
-		}
-		superuser := hasRole(claims.RealmAccess.Roles, "superuser")
-		if !superuser {
-			if contains(claims.Tenants, tenant) == false {
-				logrus.WithContext(r.Context()).Warn("tenant check failed")
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-		}
+		superuser := IsSuperuser(claims.RealmAccess.Roles)
 
 		// put it in context
 		ctx := context.WithValue(r.Context(), tenantCtxKey, strings.ToUpper(tenant))
@@ -135,45 +119,52 @@ func GQLProtect(next http.Handler) http.Handler {
 	})
 }
 
-func retrieveClaims(r *http.Request) (string, *PlatformClaims, error) {
+// authenticate reads and verifies the bearer token of the request: 403 without a usable Authorization header, 401
+// for a token that does not verify.
+func authenticate(r *http.Request) (*PlatformClaims, *VerifyError) {
 	jwtToken, err := ParseBearerTokenFromHeader(r)
 	if err != nil {
 		logrus.WithContext(r.Context()).WithError(err).Info("no access token in the request or invalid Authorization header")
-		return "", nil, &VerifyError{http.StatusForbidden, errors.New("no access token available")}
+		return nil, &VerifyError{http.StatusForbidden, errors.New("no access token available")}
 	}
 
 	claims, err := verifyAndExtractClaims(context.Background(), jwtToken)
 	if err != nil {
 		logrus.WithContext(r.Context()).WithError(err).Error("token verification failed")
-		return "", nil, &VerifyError{http.StatusUnauthorized, err}
+		return nil, &VerifyError{http.StatusUnauthorized, err}
 	}
 	logging.SetClient(r.Context(), claims.Authorized)
+	return claims, nil
+}
 
+// requestTenant is the tenant named by the request header; false when the token does not hold it (a superuser holds
+// every tenant).
+func requestTenant(r *http.Request, claims *PlatformClaims) (string, bool) {
 	tenant := r.Header.Get("tenant")
 	if len(tenant) == 0 {
 		tenant = r.Header.Get("X-Tenant")
 	}
-	superuser := hasRole(claims.RealmAccess.Roles, "superuser")
-	if !superuser {
-		if contains(claims.Tenants, tenant) == false {
-			logrus.WithContext(r.Context()).Warn("tenant check failed")
-			return tenant, nil, &VerifyError{http.StatusForbidden, errors.New("unauthorized access")}
-		}
+	if !IsSuperuser(claims.RealmAccess.Roles) && !contains(claims.Tenants, tenant) {
+		logrus.WithContext(r.Context()).Warn("tenant check failed")
+		return tenant, false
 	}
+	return tenant, true
+}
 
+func retrieveClaims(r *http.Request) (string, *PlatformClaims, error) {
+	claims, verr := authenticate(r)
+	if verr != nil {
+		return "", nil, verr
+	}
+	tenant, ok := requestTenant(r, claims)
+	if !ok {
+		return tenant, nil, &VerifyError{http.StatusForbidden, errors.New("unauthorized access")}
+	}
 	return tenant, claims, nil
 }
 
 // ConditionProtect Routes respectively to AccessGroups. Distinguish between admin route and user Route. ToDo: check body for refactoring.
 func ConditionProtect(admin JWTHandlerFunc, user JWTHandlerFunc) http.HandlerFunc {
-	toUpper := func(ss []string) []string {
-		rss := make([]string, len(ss))
-		for i, s := range ss {
-			rss[i] = strings.ToUpper(s)
-		}
-		return rss
-	}
-
 	return func(w http.ResponseWriter, r *http.Request) {
 
 		tenant, claims, err := retrieveClaims(r)
@@ -195,8 +186,38 @@ func ConditionProtect(admin JWTHandlerFunc, user JWTHandlerFunc) http.HandlerFun
 	}
 }
 
+func toUpper(ss []string) []string {
+	rss := make([]string, len(ss))
+	for i, s := range ss {
+		rss[i] = strings.ToUpper(s)
+	}
+	return rss
+}
+
 func Protect(handler JWTHandlerFunc) http.HandlerFunc {
 	return verifyRequest(handler)
+}
+
+// ProtectSuperuser lets only tokens with the realm role superuser through (bulk change of the support,
+// konzept-massenaenderungen.md D). It checks the token like Protect (retrieveClaims: missing token 403, invalid
+// token 401) but not the admin access group: a superuser skips the tenant check, so the group would open every
+// Protect route of every tenant to the token. Without the role 403. The tenant from the header goes to the
+// handler upper-cased; the handler checks that the community exists.
+func ProtectSuperuser(handler JWTHandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tenant, claims, err := retrieveClaims(r)
+		if err != nil {
+			w.WriteHeader(err.(*VerifyError).StatusCode)
+			return
+		}
+		if !IsSuperuser(claims.RealmAccess.Roles) {
+			logrus.WithContext(r.Context()).Warn("unauthorized access - request has no superuser role")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		logging.SetTenant(r.Context(), tenant)
+		handler(w, r, claims, strings.ToUpper(tenant))
+	}
 }
 
 func ProtectApi(handler JWTHandlerFunc) http.HandlerFunc {
@@ -250,14 +271,6 @@ func ProtectApi(handler JWTHandlerFunc) http.HandlerFunc {
 }
 
 func verifyRequest(handler JWTHandlerFunc) func(w http.ResponseWriter, r *http.Request) {
-	toUpper := func(ss []string) []string {
-		rss := make([]string, len(ss))
-		for i, s := range ss {
-			rss[i] = strings.ToUpper(s)
-		}
-		return rss
-	}
-
 	return func(w http.ResponseWriter, r *http.Request) {
 		tenant, claims, err := retrieveClaims(r)
 		if err != nil {

@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"testing"
 
-	"at.ourproject/vfeeg-backend/logging/logtest"
+	"at.ourproject/vfeeg-backend/logging/logcapture"
 	"at.ourproject/vfeeg-backend/model"
-	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/guregu/null.v4"
@@ -73,23 +71,41 @@ func TestPodList_zoneLevelAndCodes(t *testing.T) {
 	assert.Equal(t, "PV/E000", codes(first))
 
 	// an invalid ECZoneLevel is dropped with a warning; an ECType that does not fit GEA is logged
-	logged := logtest.Capture(t, func(w io.Writer) { logrus.SetOutput(w) })
+	logged := logcapture.JSON(t)
 	podList(3, `,"ecZoneLevel":8,"ecTypeEda":"PP"`, `,"techCode":"","fuelCode":"E001"`)
 	assert.Equal(t, null.IntFrom(2), zone(first))
 	assert.Equal(t, "PV/E001", codes(first), "an empty code does not overwrite")
-	assert.Contains(t, logged.String(), "invalid ECZoneLevel 8")
-	assert.Contains(t, logged.String(), "ECType PP, the community type GEA means GC")
+	zoneDropped := loggedAction(t, logged, "eda.podlist.zone_level_dropped")
+	require.Len(t, zoneDropped, 1, logged.String())
+	assert.Equal(t, "invalid ECZoneLevel 8", zoneDropped[0]["error.message"])
+	mismatch := loggedAction(t, logged, "eda.podlist.ectype_mismatch")
+	require.Len(t, mismatch, 1, logged.String())
+	assert.Contains(t, mismatch[0]["message"], "ECType PP, the community type GEA means GC")
+	// droppedCodes is the message of each code_dropped line since the last call
+	droppedCodes := func() []any {
+		var msgs []any
+		for _, l := range loggedAction(t, logged, "eda.podlist.code_dropped") {
+			assert.Equal(t, "warn", l["log.level"])
+			msgs = append(msgs, l["message"])
+		}
+		logged.Reset()
+		return msgs
+	}
+	assert.Empty(t, droppedCodes())
 
 	// a code longer than 10 characters or with other characters is dropped with a warning, never stored
 	// truncated; 10 characters are kept
 	podList(4, ``, `,"techCode":"ABCDEFGHIJK","fuelCode":"0123456789"`)
 	assert.Equal(t, "PV/0123456789", codes(first))
-	assert.Contains(t, logged.String(), "invalid TechCode (11 characters)")
-	assert.Contains(t, logged.String(), "event.action=eda.podlist.code_dropped")
 	assert.NotContains(t, logged.String(), meter, "metering point number masked (eegfaktura-dev#56 #12)")
+	dropped := droppedCodes()
+	require.Len(t, dropped, 1)
+	assert.Contains(t, dropped[0], "invalid TechCode (11 characters)")
 	podList(5, ``, `,"techCode":"P V","fuelCode":"E;1"`)
 	assert.Equal(t, "PV/0123456789", codes(first))
-	assert.Contains(t, logged.String(), "invalid FuelCode (3 characters)")
+	dropped = droppedCodes()
+	require.Len(t, dropped, 2, "TechCode and FuelCode")
+	assert.Contains(t, fmt.Sprint(dropped...), "invalid FuelCode (3 characters)")
 	podList(6, ``, `,"techCode":"W.IND_1-A","fuelCode":"E002"`)
 	assert.Equal(t, "W.IND_1-A/E002", codes(first))
 

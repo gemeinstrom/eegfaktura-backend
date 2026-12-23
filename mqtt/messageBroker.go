@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"at.ourproject/vfeeg-backend/database"
-	"at.ourproject/vfeeg-backend/factory"
 	"at.ourproject/vfeeg-backend/model"
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	log "github.com/sirupsen/logrus"
@@ -43,12 +42,6 @@ func (mc *CloseC) SafeClose() {
 		close(mc.C)
 		mc.closed = true
 	}
-}
-
-func (mc *CloseC) IsClosed() bool {
-	mc.mutex.Lock()
-	defer mc.mutex.Unlock()
-	return mc.closed
 }
 
 type IMessageBroker interface {
@@ -305,31 +298,6 @@ func (m *MessageBroker) command(cmd CommandMessage) {
 			if err := db.UpdateEegOnlineState(ctx, strings.ToUpper(cmd.tenant), online); err != nil {
 				log.Errorf("Error Command: %+v", err)
 			}
-		}
-		break
-	case "register-eeg":
-		var registerMsg model.RegisterEegRequest
-		err := json.Unmarshal(cmd.msg, &registerMsg)
-		if err != nil {
-			log.Errorf("Error from MQTT: (%s) cmd: %s - %v", cmd.tenant, cmd.cmd, err)
-			return
-		}
-		eeg := factory.GetEegFromRegisterEeg(registerMsg)
-		log.Printf("Register EEG: %s", eeg.Id)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		db, err := database.GetDB(ctx)
-		if err != nil {
-			log.Errorf("Database Error: %v", err)
-			return
-		}
-
-		err = db.RegisterEeg(ctx, &eeg)
-		if err != nil {
-			log.Errorf("Could not create an EEG! %v", err.Error())
-			return
 		}
 		break
 	}

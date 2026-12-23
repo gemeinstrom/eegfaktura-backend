@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -14,11 +13,10 @@ import (
 	"time"
 
 	"at.ourproject/vfeeg-backend/database"
-	"at.ourproject/vfeeg-backend/logging/logtest"
+	"at.ourproject/vfeeg-backend/logging/logcapture"
 	"at.ourproject/vfeeg-backend/model"
 	"at.ourproject/vfeeg-backend/services"
 	"github.com/jjeffery/civil"
-	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -147,7 +145,7 @@ func TestRevokeOnlyAfterAnswer(t *testing.T) {
 				assert.Equal(t, string(model.EBMS_AUFHEBUNG_CCMS), typ)
 			}
 			before := notificationCount(t, tenant)
-			logged := logtest.Capture(t, func(w io.Writer) { logrus.SetOutput(w) })
+			logged := logcapture.JSON(t)
 
 			// eda-xp copies the request's consent end into the answer; without the request it has none
 			consentEnd := requestedMs
@@ -170,15 +168,16 @@ func TestRevokeOnlyAfterAnswer(t *testing.T) {
 			}
 			if c.noRequest {
 				assert.Equal(t, 1, historyCount(t, tenant, conversation))
-				assert.Contains(t, logged.String(), "event.action=eda.revoke.request_not_found")
+				assert.Len(t, loggedAction(t, logged, "eda.revoke.request_not_found"), 1, logged.String())
 			} else {
 				assert.Equal(t, 2, historyCount(t, tenant, conversation))
 			}
 			if c.want != unchanged {
-				out := logged.String()
-				assert.Contains(t, out, "event.action=eda.revoke.inactive")
-				assert.Contains(t, out, "(conversation "+conversation+")")
-				assert.NotContains(t, out, meter, "no metering point in the status log")
+				inactive := loggedAction(t, logged, "eda.revoke.inactive")
+				require.Len(t, inactive, 1, logged.String())
+				assert.Equal(t, tenant, inactive[0]["tenant.id"])
+				assert.Contains(t, inactive[0]["message"], conversation)
+				assert.NotContains(t, logged.String(), meter, "no metering point in the status log")
 			}
 		})
 	}
@@ -197,11 +196,14 @@ func TestRevokeOnlyAfterAnswer(t *testing.T) {
 		const tenant, conversation = "TR238051", "RC238TR238051"
 		inboundFixture(t, tenant, tenant, ecId(tenant), meter, 238051, 1)
 		request(tenant, conversation)
-		logged := logtest.Capture(t, func(w io.Writer) { logrus.SetOutput(w) })
+		logged := logcapture.JSON(t)
 		answer(tenant, model.EBMS_ANTWORT_CCMS, conversation, "176",
 			time.Date(2026, 10, 20, 0, 0, 0, 0, time.Local).UnixMilli())
 		assert.Equal(t, inactiveSince(requested), stateOf(tenant))
-		assert.Contains(t, logged.String(), "event.action=eda.revoke.date_mismatch")
+		mismatch := loggedAction(t, logged, "eda.revoke.date_mismatch")
+		require.Len(t, mismatch, 1, logged.String())
+		assert.Equal(t, "warn", mismatch[0]["log.level"])
+		assert.Equal(t, tenant, mismatch[0]["tenant.id"])
 	})
 
 	// fallback chain of the date: the request in the history, the consent end of the answer, the day of the answer
@@ -234,11 +236,13 @@ func TestRevokeOnlyAfterAnswer(t *testing.T) {
 				handle(c.tenant, model.EBMS_AUFHEBUNG_CCMS, conversation, c.echo)
 				require.Equal(t, 1, historyCount(t, c.tenant, conversation))
 			}
-			logged := logtest.Capture(t, func(w io.Writer) { logrus.SetOutput(w) })
+			logged := logcapture.JSON(t)
 			from := civil.Today()
 			answer(c.tenant, model.EBMS_ABLEHNUNG_CCMS, conversation, "180", c.answerEnd)
 			assertState(t, c.want, stateOf(c.tenant), from)
-			assert.Contains(t, logged.String(), "event.action="+c.event)
+			fallback := loggedAction(t, logged, c.event)
+			require.Len(t, fallback, 1, logged.String())
+			assert.Equal(t, c.tenant, fallback[0]["tenant.id"])
 		})
 	}
 
@@ -247,14 +251,19 @@ func TestRevokeOnlyAfterAnswer(t *testing.T) {
 		require.NoError(t, err)
 		msg := model.SubscribeMessage{MessageCode: model.EBMS_ANTWORT_CCMS,
 			Payload: model.EbmsMessage{ConversationId: "RC238FAIL", ConsentEnd: laterMs}}
-		logged := logtest.Capture(t, func(w io.Writer) { logrus.SetOutput(w) })
+		logged := logcapture.JSON(t)
 		assert.Equal(t, later, revokeInactiveSince(context.Background(), failingHistory{db}, "TR238059", msg, meter))
 		msg.Payload.ConsentEnd = 0
 		from := civil.Today()
 		got := revokeInactiveSince(context.Background(), failingHistory{db}, "TR238059", msg, meter)
 		assertState(t, inactiveToday, inactiveSince(got), from)
-		assert.Contains(t, logged.String(), "event.action=eda.revoke.history_lookup_failed")
-		assert.NotContains(t, logged.String(), "request_not_found")
+		failed := loggedAction(t, logged, "eda.revoke.history_lookup_failed")
+		require.Len(t, failed, 2, logged.String())
+		for _, l := range failed {
+			assert.Equal(t, "error", l["log.level"])
+			assert.Equal(t, "connection refused", l["error.message"])
+		}
+		assert.Empty(t, loggedAction(t, logged, "eda.revoke.request_not_found"))
 	})
 
 	// a rejection that also carries a <meter> element: the reason codes still come from ResponseData, not the 99 of
@@ -305,11 +314,13 @@ func TestRevokeOnlyAfterAnswer(t *testing.T) {
 		answer(tenant, model.EBMS_ANTWORT_CCMS, conversation, "176", requestedMs)
 		handle(tenant, model.EBMS_AUFHEBUNG_CCMS, conversation+"B", fmt.Sprintf(
 			`"meter":{"meteringPoint":"%s","consentId":"C-S4"},"consentEnd":%d`, meter, laterMs))
-		logged := logtest.Capture(t, func(w io.Writer) { logrus.SetOutput(w) })
+		logged := logcapture.JSON(t)
 		answer(tenant, model.EBMS_ANTWORT_CCMS, conversation+"B", "176", laterMs)
 		assert.Equal(t, inactiveSince(requested), stateOf(tenant))
 		assert.Equal(t, int32(1), mails.Load())
-		assert.Contains(t, logged.String(), "event.action=eda.revoke.unchanged")
+		unchangedLog := loggedAction(t, logged, "eda.revoke.unchanged")
+		require.Len(t, unchangedLog, 1, logged.String())
+		assert.Equal(t, tenant, unchangedLog[0]["tenant.id"])
 	})
 
 	for i, c := range []struct{ name, codes string }{

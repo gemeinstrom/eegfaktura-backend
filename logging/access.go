@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,9 +21,11 @@ import (
 
 // The access line (concept point 6): one line per HTTP request, written when
 // the request is done, so it comes after the token check in the handler
-// wrappers (api/middleware). It holds the route template, never the raw path
-// or query, and the tenant the backend used — no user id, e-mail, name, user
-// agent or IP (no user tracking, 2026-10-29).
+// wrappers (api/middleware). It holds the route template and the values of its
+// path variables (ids, e.g. participant, metering point, tariff; a
+// metering point number counts as an id, decision 2026-11-02), never the raw
+// path or query, and the tenant the backend used — no user id, e-mail, name,
+// user agent or IP (no user tracking, 2026-10-29).
 
 const (
 	headerRequestID   = "X-Request-Id"
@@ -33,7 +36,10 @@ const (
 var skipRoutes = map[string]bool{"/healthz": true, "/readyz": true}
 
 var (
-	requestIDPattern   = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	// routeParamPattern: a path value is logged only when it looks like an id; anything else (a typo, an
+	// e-mail address in the wrong place) is left out
+	routeParamPattern  = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 	tenantPattern      = regexp.MustCompile(`^[A-Z0-9][A-Z0-9_-]{0,63}$`)
 	traceparentPattern = regexp.MustCompile(`^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$`)
 )
@@ -46,6 +52,7 @@ type accessCtxKey struct{}
 type accessInfo struct {
 	requestID, traceID, spanID  string
 	route                       string
+	routeParams                 map[string]string
 	tenant, clientID, operation string
 }
 
@@ -167,6 +174,9 @@ func AccessLog(next http.Handler) http.Handler {
 			attrs = append(attrs, slog.String("http.route", ai.route))
 			msgRoute = ai.route
 		}
+		if len(ai.routeParams) > 0 {
+			attrs = append(attrs, routeParamsAttr(ai.routeParams))
+		}
 		if ai.clientID != "" {
 			attrs = append(attrs, slog.String("client.id", ai.clientID))
 		}
@@ -195,17 +205,39 @@ func serveRecovered(next http.Handler, w http.ResponseWriter, r *http.Request) (
 }
 
 // MuxRoute is a gorilla/mux middleware (Router.Use) that records the route
-// template ("/eeg/tariff/{id}") for the access line, never the raw path.
-// mux runs it only for matched routes.
+// template ("/eeg/tariff/{id}") and the id-shaped values of its variables for
+// the access line, never the raw path. mux runs it only for matched routes.
 func MuxRoute(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ai := fromContext(r.Context()); ai != nil {
 			if cr := mux.CurrentRoute(r); cr != nil {
 				ai.route, _ = cr.GetPathTemplate()
 			}
+			for name, value := range mux.Vars(r) {
+				if routeParamPattern.MatchString(value) {
+					if ai.routeParams == nil {
+						ai.routeParams = map[string]string{}
+					}
+					ai.routeParams[name] = value
+				}
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// routeParamsAttr is the object http.route_params, e.g. {"pid": "…", "mid": "AT…"}, keys in a fixed order.
+func routeParamsAttr(params map[string]string) slog.Attr {
+	names := make([]string, 0, len(params))
+	for name := range params {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	attrs := make([]any, 0, len(names))
+	for _, name := range names {
+		attrs = append(attrs, slog.String(name, params[name]))
+	}
+	return slog.Group("http.route_params", attrs...)
 }
 
 // newRequestID is a random (version 4) UUID as 32 hex characters.

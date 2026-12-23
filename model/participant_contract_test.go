@@ -12,6 +12,8 @@ import (
 // GET /participant JSON contract (caller eegfaktura-energystore, member tokens): energystore reads
 // meters[].meteringPoint, meters[].status, meters[].registeredSince and meters[].participantState.activeSince/inactiveSince
 // (yyyy-mm-dd or null) to limit a member to its own metering points and their participation window.
+// eegfaktura-web reads meters[].participantState.gaps ([{from, to}] ascending, always there, [] without a gap;
+// platform#310) to skip those days in the report instead of counting L0.
 func TestParticipantMetersJSONForEnergystore(t *testing.T) {
 	p := EegParticipant{EegParticipantBase: EegParticipantBase{MeteringPoint: []*MeteringPoint{
 		{
@@ -46,6 +48,31 @@ func TestParticipantMetersJSONForEnergystore(t *testing.T) {
 	assert.Equal(t, "2026-02-01", m.ParticipantState["activeSince"])
 	assert.Contains(t, m.ParticipantState, "inactiveSince")
 	assert.Nil(t, m.ParticipantState["inactiveSince"], "no end date: null")
+	assert.Equal(t, []any{}, m.ParticipantState["gaps"], "no gap: [] and not null")
+}
+
+func TestParticipantMeterGapsJSON(t *testing.T) {
+	p := EegParticipant{EegParticipantBase: EegParticipantBase{MeteringPoint: []*MeteringPoint{{
+		MeteringPoint: "AT0030000000000000000000000000001",
+		State: &MeterState{Gaps: []MeterGap{
+			{From: civil.DateFor(2026, 10, 12), To: civil.DateFor(2026, 10, 31)},
+			{From: civil.DateFor(2026, 12, 10), To: civil.DateFor(2026, 12, 19)},
+		}},
+	}}}}
+	b, err := json.Marshal(&p)
+	require.NoError(t, err)
+	var got struct {
+		Meters []struct {
+			ParticipantState struct {
+				Gaps []map[string]string `json:"gaps"`
+			} `json:"participantState"`
+		} `json:"meters"`
+	}
+	require.NoError(t, json.Unmarshal(b, &got))
+	assert.Equal(t, []map[string]string{
+		{"from": "2026-10-12", "to": "2026-10-31"},
+		{"from": "2026-12-10", "to": "2026-12-19"},
+	}, got.Meters[0].ParticipantState.Gaps)
 }
 
 // An empty status is left out (omitempty); energystore reads a missing status as empty.

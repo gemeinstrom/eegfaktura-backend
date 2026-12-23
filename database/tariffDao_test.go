@@ -11,24 +11,6 @@ import (
 	"testing"
 )
 
-//func openTestDb() (*sqlx.DB, error) {
-//	testDB.Open(context.Background())
-//	return testDB.DbInstance, nil
-//}
-
-//func TestMain(m *testing.M) {
-//	testDB = SetupTestDatabase()
-//	_, err := GetTestDB(context.Background())
-//	if err != nil {
-//		panic(err)
-//	}
-//	defer func() {
-//		//db.Close()
-//		testDB.TearDown()
-//	}()
-//	os.Exit(m.Run())
-//}
-
 // A failing query is an error, not an empty tariff list.
 func TestGetTariffReportsAQueryError(t *testing.T) {
 	dbx, mock := newTxMock(t)
@@ -47,12 +29,8 @@ func TestAddTariff(t *testing.T) {
 	tariff := model.Tariff{Version: 0, Name: "Sepp", UseVat: false, BillingPeriod: "monthly", FreeKWh: null.IntFrom(100), CentPerKWh: 12}
 	dbx, mock := newTxMock(t)
 
-	//stmt := "INSERT INTO (.+) VALUES \\(0, 0, 0, 'monthly', 0, 12, 0, 100, DEFAULT, 'Sepp', 0, 'sepp', '', FALSE, 0, 1\\)"
-	//stmt := "INSERT INTO \"base\".\"tariff\" \\(\"accountGrossAmount\", \"accountNetAmount\", \"baseFee\", \"billingPeriod\", \"businessNr\", \"centPerKWh\", \"createdBy\", \"createdDate\", \"discount\", \"freeKWh\", \"id\", \"lastModifiedDate\", \"meteringPointFee\", \"name\", \"participantFee\", \"tenant\", \"type\", \"useMeteringPointFee\", \"useVat\", \"vatInPercent\", \"vatSupplementaryText\", \"version\"\\) VALUES (.+)"
-
 	mock.ExpectBegin()
 	mock.ExpectExec("INSERT INTO \"base\".\"tariff\" (.+)").WillReturnResult(sqlmock.NewResult(1, 1))
-	//mock.ExpectExec("Update \"base\".\"tariff\" SET (.+)").WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 
 	err := AddTariff(context.Background(), dbx, "TE000001", "sepp", &tariff)

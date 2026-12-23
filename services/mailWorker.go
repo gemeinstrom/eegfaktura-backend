@@ -41,7 +41,7 @@ type MailAttempt struct {
 	Tenant     string
 	Identifier string // what the notification names, e.g. the metering point
 	// DedupeKey: an attempt is skipped when an earlier attempt of the same job with this key was
-	// sent or not confirmed (probably sent). Empty: never skipped.
+	// sent or has no known result (unconfirmed or unknown). Empty: never skipped.
 	DedupeKey string
 	Send      func() error
 }
@@ -164,8 +164,10 @@ func (j MailJob) attempt(a MailAttempt) (sent bool) {
 	if err != nil {
 		j.report(a, err)
 	}
-	// a mail the server did not confirm was probably sent; a partial delivery reached the valid recipients
-	return err == nil || errors.Is(err, ErrMailUnconfirmed) || errors.Is(err, ErrMailPartlyDelivered)
+	// a mail without a known result may have gone out (no second copy for the same dedupe key); a partial
+	// delivery reached the valid recipients
+	_, unconfirmed := UnconfirmedMailText(err)
+	return err == nil || unconfirmed || errors.Is(err, ErrMailPartlyDelivered)
 }
 
 // report writes the log line and the notification for the community.
